@@ -40,6 +40,7 @@ pub fn key_to_info(key: &str) -> Option<&str> {
         "CommentDelimiters" => Some(include_str!("../doc/ini/CommentDelimiters.md")),
         "IgnorePatterns" => Some(include_str!("../doc/ini/IgnorePatterns.md")),
         "Lang" => Some(include_str!("../doc/ini/Lang.md")),
+        "Grammars" => Some(include_str!("../doc/ini/Grammars.md")),
         "NLPEndpoint" => Some(include_str!("../doc/ini/NLPEndpoint.md")),
         "View" => Some(include_str!("../doc/ini/View.md")),
         _ => None,

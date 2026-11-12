@@ -12,6 +12,8 @@ A list of tokens with associated NLP metadata.
 Supported token fields are:
 
 - `pattern`: a regex pattern matched against token text.
-- `tag`: a POS-tag pattern (for example, `NN|NNS`).
+- `tag`: a Penn Treebank tag pattern (for example, `NN|NNS`); English only.
+- `upos`: a universal tag (for example, `ADJ`), which reads the same in every
+  language `Lang` names. A token sets `tag` or `upos`, not both.
 - `skip`: number of optional positions before this token.
 - `negate`: invert `pattern`/`tag` matching.
