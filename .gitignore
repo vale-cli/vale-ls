@@ -9,3 +9,14 @@
 # Added by cargo
 
 /target
+
+# Vale: packages that `vale sync` installs. The vocabulary and the styles
+# kept in the repository stay tracked.
+.github/styles/*
+!.github/styles/Readability/
+!.github/styles/Test/
+!.github/styles/config/
+.github/styles/config/*
+!.github/styles/config/vocabularies/
+.github/styles/config/vocabularies/*
+!.github/styles/config/vocabularies/LSP/
