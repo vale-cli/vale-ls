@@ -132,6 +132,10 @@ pub(crate) struct ValeAlert {
     pub severity: String,
     #[serde(rename = "Message")]
     pub message: String,
+    /// What else Vale said, such as the match's `Groups`: a fix is worked
+    /// out from the alert, so `vale fix` gets it back whole.
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -347,7 +351,8 @@ impl ValeManager {
     }
 
     pub(crate) fn sync(&self, config_path: String, cwd: String) -> Result<(), Error> {
-        let mut args = self.config_args(&config_path);
+        let mut args = self.args.clone();
+        args.extend(self.config_args(&config_path));
         args.push("sync".to_string());
 
         let exe = self.exe_path(false)?;
@@ -356,10 +361,16 @@ impl ValeManager {
             cmd.current_dir(dir);
         }
 
-        // NOTE: Calling `status` causes the server to crash?
-        let _ = cmd.args(args).output()?;
+        let out = cmd.args(args).output()?;
+        if out.status.success() {
+            return Ok(());
+        }
 
-        Ok(())
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Err(match ValeError::parse(&stderr) {
+            Some(err) => Error::Msg(err.text),
+            None => Error::Msg(stderr.trim().to_string()),
+        })
     }
 
     pub(crate) fn config(&self, config_path: String, cwd: String) -> Result<ValeConfig, Error> {

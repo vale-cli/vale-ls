@@ -13,7 +13,8 @@ flate2 = "1.0.25"
 im-rc = "15.0.0"
 log = "0.4.14"
 reqwest = {version = "0.11", default-features = false, features = ["json", "blocking", "rustls-tls-native-roots"]}
-ropey = "1.5.0"
+# Lines end where LSP says they do: at `\n`, `\r\n`, and `\r`.
+ropey = {version = "1.5.0", default-features = false, features = ["cr_lines", "simd"]}
 semver = "1.0.17"
 serde = {version = "1.0", features = ["derive"]}
 serde_json = "1.0.78"

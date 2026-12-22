@@ -33,8 +33,12 @@ pub(crate) fn position_to_range(p: Position, rope: &Rope) -> Option<Range> {
     let line = p.line as usize;
     let index = p.character as usize;
 
-    let context = rope.line(line);
-    let extent = context.chars().count() - 1;
+    // The cursor may be past the text we hold, or on an empty last line.
+    let context = rope.get_line(line)?;
+    let extent = context.len_chars().checked_sub(1)?;
+    if index > extent + 1 {
+        return None;
+    }
 
     let mut start = index;
     while start > 0 && !context.char(start - 1).is_whitespace() {
@@ -74,49 +78,83 @@ pub(crate) fn range_to_token(r: Range, rope: &Rope) -> String {
     token.to_string()
 }
 
-pub(crate) fn alert_to_range(alert: vale::ValeAlert) -> Range {
-    Range {
-        start: Position {
-            line: alert.line as u32 - 1,
-            character: alert.span.0 as u32 - 1,
-        },
-        end: Position {
-            line: alert.line as u32 - 1,
-            character: alert.span.1 as u32,
-        },
+/// `locate` returns where an alert's match is in `rope`, in characters, or
+/// `None` when the text there isn't the match: the document has changed, or
+/// the match was read out of markup. A match may run past its line.
+pub(crate) fn locate(alert: &vale::ValeAlert, rope: &Rope) -> Option<(usize, usize)> {
+    let line = alert.line.checked_sub(1)?;
+    let column = alert.span.0.checked_sub(1)?;
+    if alert.matched.is_empty() || column >= rope.get_line(line)?.len_chars() {
+        return None;
     }
+
+    let start = rope.line_to_char(line) + column;
+    let mut end = start;
+    for want in alert.matched.chars() {
+        // Vale reads `\r\n` as `\n`.
+        if want == '\n' && rope.get_char(end) == Some('\r') {
+            end += 1;
+        }
+        if rope.get_char(end) != Some(want) {
+            return None;
+        }
+        end += 1;
+    }
+    Some((start, end))
+}
+
+/// `chars_to_range` turns character offsets into an LSP range, whose columns
+/// count UTF-16 units.
+pub(crate) fn chars_to_range((start, end): (usize, usize), rope: &Rope) -> Range {
+    let position = |at: usize| {
+        let line = rope.char_to_line(at);
+        let column = rope.char_to_utf16_cu(at) - rope.char_to_utf16_cu(rope.line_to_char(line));
+        Position::new(line as u32, column as u32)
+    };
+    Range::new(position(start), position(end))
+}
+
+/// `alert_to_range` is where to show an alert: on its match, or on the span
+/// Vale gave, kept to its line, when the match isn't there as written.
+pub(crate) fn alert_to_range(alert: &vale::ValeAlert, rope: &Rope) -> Range {
+    if let Some(found) = locate(alert, rope) {
+        return chars_to_range(found, rope);
+    }
+
+    let line = alert.line.saturating_sub(1);
+    let (first, last) = (alert.span.0.saturating_sub(1), alert.span.1);
+    let Some(text) = rope.get_line(line) else {
+        return Range::new(
+            Position::new(line as u32, first as u32),
+            Position::new(line as u32, last as u32),
+        );
+    };
+    let ending = text.chars().filter(|c| matches!(c, '\n' | '\r')).count();
+    let length = text.len_chars() - ending;
+    let base = rope.line_to_char(line);
+    let first = first.min(length);
+    chars_to_range((base + first, base + last.clamp(first, length)), rope)
 }
 
 /// `widen_removal` takes one adjacent space along with a removed match, so
 /// that two aren't left behind, unless a word beside the match needs it. It
 /// is the rule `vale fix --apply` follows.
-pub(crate) fn widen_removal(mut r: Range, rope: &Rope) -> Range {
+pub(crate) fn widen_removal((start, end): (usize, usize), rope: &Rope) -> (usize, usize) {
     // These open or close text alike, so what is past them decides.
     let marks = |c: &char| "*_\"'`".contains(*c);
 
-    let Some(line) = rope.get_line(r.start.line as usize) else {
-        return r;
-    };
-    let line: Vec<char> = line.chars().collect();
-    let (start, end) = (r.start.character as usize, r.end.character as usize);
-    if start > end || end > line.len() {
-        return r;
-    }
-
-    if line.get(end) == Some(&' ') {
-        let before = line[..start].iter().rev().find(|c| !marks(c));
-        if before.map_or(true, |c| c.is_whitespace() || "([{<“‘—–-/".contains(*c)) {
-            r.end.character += 1;
+    if rope.get_char(end) == Some(' ') {
+        let before = rope.chars_at(start).reversed().find(|c| !marks(c));
+        if before.map_or(true, |c| c.is_whitespace() || "([{<“‘—–-/".contains(c)) {
+            return (start, end + 1);
         }
-    } else if start > 0 && line[start - 1] == ' ' {
-        let after = line[end..].iter().find(|c| !marks(c));
-        if after.map_or(true, |c| {
-            c.is_whitespace() || ".,;:!?)]}>”’…—–".contains(*c)
-        }) {
-            r.start.character -= 1;
+    } else if start > 0 && rope.char(start - 1) == ' ' {
+        let after = rope.chars_at(end).find(|c| !marks(c));
+        if after.map_or(true, |c| c.is_whitespace() || ".,;:!?)]}>”’…—–".contains(c)) {
+            return (start - 1, end);
         }
     }
-    r
+    (start, end)
 }
 
 pub(crate) fn severity_to_level(severity: String) -> DiagnosticSeverity {
@@ -157,9 +195,9 @@ pub(crate) fn pkg_to_completion(pkg: pkg::Package) -> CompletionItem {
     }
 }
 
-pub(crate) fn alert_to_diagnostic(alert: &vale::ValeAlert) -> Diagnostic {
+pub(crate) fn alert_to_diagnostic(alert: &vale::ValeAlert, rope: &Rope) -> Diagnostic {
     let mut d = Diagnostic {
-        range: alert_to_range(alert.clone()),
+        range: alert_to_range(alert, rope),
         severity: Some(severity_to_level(alert.severity.clone())),
         code: Some(NumberOrString::String(alert.check.clone())),
         source: Some("vale-ls".to_string()),
@@ -299,20 +337,79 @@ mod tests {
             ("“Größe” is very good", "very", "“Größe” is good"),
         ] {
             let rope = Rope::from_str(text);
-            let at = text[..text.find(matched).unwrap()].chars().count() as u32;
-            let len = matched.chars().count() as u32;
-            let r = Range::new(Position::new(0, at), Position::new(0, at + len));
+            let start = text[..text.find(matched).unwrap()].chars().count();
+            let (start, end) = widen_removal((start, start + matched.chars().count()), &rope);
 
-            let r = widen_removal(r, &rope);
-            let chars: Vec<char> = text.chars().collect();
-            let mut got: String = chars[..r.start.character as usize].iter().collect();
-            got.extend(&chars[r.end.character as usize..]);
-            assert_eq!(got, want, "{:?} from {:?}", matched, text);
+            let mut got = rope.clone();
+            got.remove(start..end);
+            assert_eq!(got.to_string(), want, "{:?} from {:?}", matched, text);
         }
+    }
 
-        // The page changed since the alert: the range is left as it was.
-        let gone = Range::new(Position::new(4, 0), Position::new(4, 3));
-        assert_eq!(widen_removal(gone, &Rope::from_str("one line")), gone);
+    fn alert(line: usize, span: (usize, usize), matched: &str) -> vale::ValeAlert {
+        serde_json::from_value(serde_json::json!({
+            "Action": {"Name": "", "Params": null}, "Check": "T.R", "Match": matched,
+            "Description": "", "Link": "", "Line": line, "Span": [span.0, span.1],
+            "Severity": "error", "Message": "", "Groups": ["a"]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn ranges_count_utf16_units_and_lines() {
+        let range = |a, b, c, d| Range::new(Position::new(a, b), Position::new(c, d));
+        for (text, a, want) in [
+            ("a very b", alert(1, (3, 6), "very"), range(0, 2, 0, 6)),
+            ("🎉🎉 very", alert(1, (4, 7), "very"), range(0, 5, 0, 9)),
+            (
+                "in order\nto win",
+                alert(1, (1, 11), "in order\nto"),
+                range(0, 0, 1, 2),
+            ),
+            (
+                "in order\r\nto win",
+                alert(1, (1, 11), "in order\nto"),
+                range(0, 0, 1, 2),
+            ),
+            // A line separator is a character, not the end of a line.
+            (
+                "a\u{2028}b\nvery",
+                alert(2, (1, 4), "very"),
+                range(1, 0, 1, 4),
+            ),
+            // Not there as written: the span, kept to its line.
+            (
+                "> in order\n> to win",
+                alert(1, (3, 13), "in order\nto"),
+                range(0, 2, 0, 10),
+            ),
+            ("🎉 *a* b\n", alert(1, (3, 7), "a b"), range(0, 3, 0, 8)),
+            ("short", alert(4, (2, 3), "x"), range(3, 1, 3, 3)),
+        ] {
+            assert_eq!(alert_to_range(&a, &Rope::from_str(text)), want, "{text:?}");
+        }
+        assert_eq!(
+            locate(&alert(1, (1, 4), "very"), &Rope::from_str("much")),
+            None
+        );
+    }
+
+    #[test]
+    fn an_alert_keeps_what_it_came_with() {
+        let kept = serde_json::to_value(alert(1, (1, 1), "x")).unwrap();
+        assert_eq!(kept["Groups"], serde_json::json!(["a"]));
+    }
+
+    #[test]
+    fn a_cursor_outside_the_text_has_no_token() {
+        let rope = Rope::from_str("Vocab = X\n");
+        for (line, character) in [(1, 0), (9, 0), (0, 99)] {
+            assert_eq!(
+                position_to_range(Position::new(line, character), &rope),
+                None
+            );
+        }
+        assert!(position_to_range(Position::new(0, 2), &rope).is_some());
     }
 
     #[test]

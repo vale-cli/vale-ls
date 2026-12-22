@@ -148,6 +148,10 @@ impl LanguageServer for Backend {
         }
     }
 
+    async fn did_close(&self, params: DidCloseTextDocumentParams) {
+        self.document_map.remove(params.text_document.uri.as_str());
+    }
+
     async fn execute_command(&self, params: ExecuteCommandParams) -> Result<Option<Value>> {
         match params.command.as_str() {
             "cli.sync" => self.do_sync().await,
@@ -214,7 +218,7 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position_params.text_document.uri;
 
         let ext = self.get_ext(uri.clone());
-        if self.document_map.get(uri.as_str()).is_none() {
+        if ext.is_empty() || self.document_map.get(uri.as_str()).is_none() {
             return Ok(None);
         }
         let pos = params.text_document_position_params.position;
@@ -291,14 +295,16 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position.text_document.uri;
 
         let ext = self.get_ext(uri.clone());
-        if self.document_map.get(uri.as_str()).is_none() {
+        if ext.is_empty() || self.document_map.get(uri.as_str()).is_none() {
             return Ok(None);
         }
 
         let position = params.text_document_position.position;
         let rope = self.document_map.get(uri.as_str()).unwrap();
 
-        let context = rope.line(position.line as usize);
+        let Some(context) = rope.get_line(position.line as usize) else {
+            return Ok(None);
+        };
         let line = context.as_str().to_owned().unwrap_or("");
 
         let config = self.vale().config(self.config_path(), self.root_for(&uri));
@@ -433,6 +439,7 @@ impl Backend {
 
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
+            let rope = Rope::from_str(&text);
 
             // A newer edit arrived while we waited; it owns the next lint.
             if versions.get(uri.as_str()).map(|v| *v) != Some(version) {
@@ -453,7 +460,7 @@ impl Backend {
                     let diagnostics = result
                         .values()
                         .flatten()
-                        .map(utils::alert_to_diagnostic)
+                        .map(|alert| utils::alert_to_diagnostic(alert, &rope))
                         .collect();
 
                     Self::clear_errors(&client, &config_errors).await;
@@ -481,13 +488,14 @@ impl Backend {
 
     /// `lint` runs Vale over `uri` and publishes what it reports.
     ///
-    /// Vale reads the file from disk, so this doesn't need the document's
-    /// text -- which matters for the documents we don't track, like Markdown.
+    /// Vale reads the file from disk; the text we hold is only for placing
+    /// what it reports.
     async fn lint(&self, uri: &Url) {
         let fp = uri.to_file_path();
 
         let vale = self.vale();
         let has_cli = vale.is_installed();
+        let rope = self.text_of(uri).unwrap_or_default();
 
         if has_cli && fp.is_ok() {
             match vale.run(fp.unwrap(), self.config_path(), self.config_filter()) {
@@ -495,7 +503,7 @@ impl Backend {
                     let mut diagnostics = Vec::new();
                     for (_, v) in result.iter() {
                         for alert in v {
-                            diagnostics.push(utils::alert_to_diagnostic(alert));
+                            diagnostics.push(utils::alert_to_diagnostic(alert, &rope));
                         }
                     }
                     Self::clear_errors(&self.client, &self.config_errors).await;
@@ -772,12 +780,18 @@ impl Backend {
     }
 
     fn update(&self, params: TextDocumentItem) {
-        let uri = params.uri.clone();
-        if self.get_ext(uri) != "" {
-            let rope = ropey::Rope::from_str(&params.text);
-            self.document_map
-                .insert(params.uri.to_string(), rope.clone());
+        self.document_map
+            .insert(params.uri.to_string(), Rope::from_str(&params.text));
+    }
+
+    /// `text_of` returns a document's text: what the client last sent, or
+    /// what is on disk for one it hasn't opened.
+    fn text_of(&self, uri: &Url) -> Option<Rope> {
+        if let Some(rope) = self.document_map.get(uri.as_str()) {
+            return Some(rope.clone());
         }
+        let text = std::fs::read_to_string(uri.to_file_path().ok()?).ok()?;
+        Some(Rope::from_str(&text))
     }
 
     fn get_ext(&self, uri: Url) -> String {
@@ -837,7 +851,19 @@ impl Backend {
             return actions;
         }
 
+        // As with `fix --apply`, a fix is only for the text it was made for.
         let uri = &params.text_document.uri;
+        let Some(rope) = self.text_of(uri) else {
+            return actions;
+        };
+        let Some(mut found) = utils::locate(&alert, &rope) else {
+            return actions;
+        };
+        if action == "remove" && !alert.action.exact {
+            found = utils::widen_removal(found, &rope);
+        }
+        let range = utils::chars_to_range(found, &rope);
+
         let fixed = match self
             .vale()
             .fix(&raw, self.config_path(), self.root_for(uri))
@@ -850,13 +876,6 @@ impl Backend {
                 return actions;
             }
         };
-
-        let mut range = utils::alert_to_range(alert.clone());
-        if action == "remove" && !alert.action.exact {
-            if let Some(rope) = self.document_map.get(uri.as_str()) {
-                range = utils::widen_removal(range, &rope);
-            }
-        }
 
         for fix in fixed.suggestions {
             actions.push(CodeActionOrCommand::CodeAction(CodeAction {
