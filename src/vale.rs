@@ -1,14 +1,16 @@
 use core::fmt;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::{env, io, path};
+use std::time::Duration;
+use std::{env, path};
 
 use flate2::read::GzDecoder;
-use reqwest;
 use semver::Version;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tar::Archive;
 use tempfile::NamedTempFile;
 use which::which;
@@ -138,6 +140,25 @@ pub(crate) struct ValeAlert {
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
+impl ValeAlert {
+    /// The fixes Vale worked out while linting. A misspelling has none here:
+    /// looking those up takes a `vale fix`, as it does in older versions.
+    pub fn suggestions(&self) -> Vec<String> {
+        self.rest
+            .get("Suggestions")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Whether the alert is for a misspelling. A spelling rule's bare
+    /// `suggest` means its dictionaries, and only it may leave them out.
+    pub fn is_misspelling(&self) -> bool {
+        let params = self.action.params.as_deref().unwrap_or_default();
+        params.iter().any(|p| p == "spellings")
+            || (self.action.name.as_deref() == Some("suggest") && params.is_empty())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ValeManager {
     pub managed_exe: PathBuf,
@@ -158,6 +179,12 @@ pub struct ValeManager {
 //
 // ValeManager is responsible for downloading and installing Vale, as well as
 // running Vale and parsing its output.
+impl Default for ValeManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ValeManager {
     // `new` creates a new ValeManager.
     //
@@ -177,7 +204,7 @@ impl ValeManager {
 
         let fallback = which("vale").unwrap_or(PathBuf::from(""));
         let mut bin_dir = match env::current_exe() {
-            Ok(exe_path) => exe_path.parent().unwrap().to_path_buf(),
+            Ok(exe_path) => exe_path.parent().unwrap_or(&exe_path).to_path_buf(),
             Err(_) => PathBuf::from(""),
         };
 
@@ -254,14 +281,48 @@ impl ValeManager {
             return Ok(format!("Using {}; skipping install.", exe.display()));
         }
 
-        let newer = self.newer_version()?;
-        if newer.is_some() {
-            let v = newer.unwrap();
-            self.install(&self.managed_bin, &v, &self.arch)?;
-            Ok(format!("Vale v{} installed.", v))
-        } else {
-            Ok("Vale is up to date.".to_string())
+        match self.newer_version()? {
+            Some(v) => {
+                self.install(RELEASES, &v)?;
+                Ok(format!("Vale v{} installed.", v))
+            }
+            None => Ok("Vale is up to date.".to_string()),
         }
+    }
+
+    /// `command` returns a call to Vale from `cwd`, if that's a directory.
+    fn command(&self, cwd: &str, args: Vec<String>) -> Result<Command, Error> {
+        let mut cmd = Command::new(self.exe_path(false)?);
+        if let Some(dir) = Self::resolve_cwd(cwd) {
+            cmd.current_dir(dir);
+        }
+        cmd.args(args);
+        Ok(cmd)
+    }
+
+    /// `read_json` reads what a subcommand printed or, when it printed
+    /// nothing, returns the reason it gave on stderr.
+    fn read_json<T: DeserializeOwned>(out: Output) -> Result<T, Error> {
+        if out.stdout.is_empty() {
+            return Err(Self::failure(&out));
+        }
+        Ok(serde_json::from_slice(&out.stdout)?)
+    }
+
+    fn failure(out: &Output) -> Error {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Error::Msg(match ValeError::parse(&stderr) {
+            Some(err) => err.text,
+            None if stderr.trim().is_empty() => format!("Vale stopped ({}).", out.status),
+            None => stderr.trim().to_string(),
+        })
+    }
+
+    /// The directory `fp` is in, which is where Vale looks for its config.
+    fn dir_of(fp: &Path) -> String {
+        fp.parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
     }
 
     /// `run_buffer` lints text that hasn't been written to disk yet.
@@ -279,22 +340,13 @@ impl ValeManager {
         let mut args = self.args.clone();
 
         args.extend(self.config_args(&config_path));
-        if filter != "" {
+        if !filter.is_empty() {
             args.push(format!("--filter={}", filter));
         }
         args.push(format!("--path={}", fp.as_path().display()));
 
-        let exe = self.exe_path(false)?;
-        let mut cmd = Command::new(exe.as_os_str());
-        if let Some(dir) = fp
-            .parent()
-            .and_then(|p| Self::resolve_cwd(&p.to_string_lossy()))
-        {
-            cmd.current_dir(dir);
-        }
-
-        let mut child = cmd
-            .args(args)
+        let mut child = self
+            .command(&Self::dir_of(&fp), args)?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -328,19 +380,14 @@ impl ValeManager {
         filter: String,
     ) -> Result<HashMap<String, Vec<ValeAlert>>, Error> {
         let mut args = self.args.clone();
-        let cwd = fp.parent().unwrap();
 
         args.extend(self.config_args(&config_path));
-        if filter != "" {
+        if !filter.is_empty() {
             args.push(format!("--filter={}", filter));
         }
         args.push(fp.as_path().display().to_string());
 
-        let exe = self.exe_path(false)?;
-        let out = Command::new(exe.as_os_str())
-            .current_dir(cwd)
-            .args(args)
-            .output()?;
+        let out = self.command(&Self::dir_of(&fp), args)?.output()?;
 
         self.parse_output(out)
     }
@@ -350,13 +397,11 @@ impl ValeManager {
         let out = Command::new(exe.as_os_str()).arg("-v").output()?;
         let buf = String::from_utf8(out.stdout)?;
 
-        let v = buf
-            .trim()
-            .strip_prefix("vale version ")
-            .unwrap()
-            .to_string();
-
-        Ok(v)
+        // A build from source may have no number, or a `v` before it.
+        match buf.trim().strip_prefix("vale version ") {
+            Some(v) => Ok(v.trim_start_matches('v').to_string()),
+            None => Err(Error::from(format!("Not a Vale version: '{}'", buf.trim()))),
+        }
     }
 
     pub(crate) fn sync(&self, config_path: String, cwd: String) -> Result<(), Error> {
@@ -364,38 +409,18 @@ impl ValeManager {
         args.extend(self.config_args(&config_path));
         args.push("sync".to_string());
 
-        let exe = self.exe_path(false)?;
-        let mut cmd = Command::new(exe.as_os_str());
-        if let Some(dir) = Self::resolve_cwd(&cwd) {
-            cmd.current_dir(dir);
-        }
-
-        let out = cmd.args(args).output()?;
+        let out = self.command(&cwd, args)?.output()?;
         if out.status.success() {
             return Ok(());
         }
-
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        Err(match ValeError::parse(&stderr) {
-            Some(err) => Error::Msg(err.text),
-            None => Error::Msg(stderr.trim().to_string()),
-        })
+        Err(Self::failure(&out))
     }
 
     pub(crate) fn config(&self, config_path: String, cwd: String) -> Result<ValeConfig, Error> {
         let mut args = self.config_args(&config_path);
         args.push("ls-config".to_string());
 
-        let exe = self.exe_path(false)?;
-        let mut cmd = Command::new(exe.as_os_str());
-        if let Some(dir) = Self::resolve_cwd(&cwd) {
-            cmd.current_dir(dir);
-        }
-
-        let out = cmd.args(args).output()?;
-
-        let config: ValeConfig = serde_json::from_slice(&out.stdout)?;
-        Ok(config)
+        Self::read_json(self.command(&cwd, args)?.output()?)
     }
 
     /// `metrics` reports the given file's internal metrics -- word count,
@@ -409,19 +434,7 @@ impl ValeManager {
         args.push("ls-metrics".to_string());
         args.push(fp.as_path().display().to_string());
 
-        let exe = self.exe_path(false)?;
-        let mut cmd = Command::new(exe.as_os_str());
-        if let Some(dir) = fp
-            .parent()
-            .and_then(|p| Self::resolve_cwd(&p.to_string_lossy()))
-        {
-            cmd.current_dir(dir);
-        }
-
-        let out = cmd.args(args).output()?;
-        let metrics = serde_json::from_slice(&out.stdout)?;
-
-        Ok(metrics)
+        Self::read_json(self.command(&Self::dir_of(&fp), args)?.output()?)
     }
 
     /// `fix` asks Vale how the given alert could be resolved.
@@ -442,22 +455,7 @@ impl ValeManager {
         args.push("fix".to_string());
         args.push(file.path().display().to_string());
 
-        let exe = self.exe_path(false)?;
-        let mut cmd = Command::new(exe.as_os_str());
-        if let Some(dir) = Self::resolve_cwd(&cwd) {
-            cmd.current_dir(dir);
-        }
-
-        let out = cmd.args(args).output()?;
-        let buf = String::from_utf8(out.stdout)?;
-        if buf.is_empty() {
-            // Vale reports its own failures on stderr; parsing the empty
-            // stdout would blame the JSON instead.
-            return Err(Error::Msg(String::from_utf8(out.stderr)?));
-        }
-
-        let fix: ValeFix = serde_json::from_str(&buf)?;
-        Ok(fix)
+        Self::read_json(self.command(&cwd, args)?.output()?)
     }
 
     pub(crate) fn upload_rule(
@@ -466,7 +464,7 @@ impl ValeManager {
         cwd: String,
         rule: String,
     ) -> Result<regex101::Regex101Session, Error> {
-        let rule = self.compile(config_path, cwd.clone(), rule)?;
+        let rule = self.compile(config_path, cwd, rule)?;
         let session = regex101::upload(rule.pattern)?;
         Ok(session)
     }
@@ -477,21 +475,15 @@ impl ValeManager {
         cwd: String,
         rule: String,
     ) -> Result<CompiledRule, Error> {
-        let mut args = self.config_args(&config_path);
-
+        let mut args = self.args.clone();
+        args.extend(self.config_args(&config_path));
         args.push("compile".to_string());
         args.push(rule);
 
-        let exe = self.exe_path(false)?;
-        let mut cmd = Command::new(exe.as_os_str());
-        if let Some(dir) = Self::resolve_cwd(&cwd) {
-            cmd.current_dir(dir);
+        let rule: CompiledRule = Self::read_json(self.command(&cwd, args)?.output()?)?;
+        if rule.pattern.is_empty() {
+            return Err(Error::from("this kind of rule has no pattern."));
         }
-
-        let compiled = cmd.args(args).output()?;
-
-        let buf = String::from_utf8(compiled.stdout)?;
-        let rule: CompiledRule = serde_json::from_str(&buf)?;
 
         Ok(rule)
     }
@@ -521,7 +513,7 @@ impl ValeManager {
             Ok(current) => {
                 let v1 = Version::parse(&current)?;
                 let v2 = Version::parse(&latest)?;
-                if v2 != v1 {
+                if v2 > v1 {
                     Ok(Some(latest))
                 } else {
                     Ok(None)
@@ -547,43 +539,108 @@ impl ValeManager {
 
     /// `fetch_version` returns the latest version of Vale.
     fn fetch_version(&self) -> Result<String, Error> {
-        let client = reqwest::blocking::Client::builder()
-            .user_agent("vale-ls")
-            .build()?;
-
-        let resp = client.get(LATEST).send()?;
-        let info: Release = resp.json()?;
-
-        let tag = info.tag_name.strip_prefix("v").unwrap().to_string();
-        Ok(tag)
+        let info: Release = serde_json::from_slice(&Self::download(LATEST)?)?;
+        Ok(info.tag_name.trim_start_matches('v').to_string())
     }
 
-    /// `install` downloads the latest version of Vale and extracts it to the
-    /// specified path.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - A path to the directory where Vale should be installed.
-    /// * `version` - A string representing the version to be installed.
-    /// * `arch` - A string representing the architecture to be installed.
-    fn install(&self, path: &Path, v: &str, arch: &str) -> Result<(), Error> {
-        let mut asset = format!("/v{}/vale_{}_{}.tar.gz", v, v, arch);
-        if arch.to_lowercase().contains("windows") {
-            asset = format!("/v{}/vale_{}_{}.zip", v, v, arch);
-        }
-        let url = format!("{}{}", RELEASES, asset);
+    /// `download` returns what is at `url`; an error page isn't it.
+    fn download(url: &str) -> Result<Vec<u8>, Error> {
+        let client = reqwest::blocking::Client::builder()
+            .user_agent("vale-ls")
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(600))
+            .build()?;
 
-        let resp = reqwest::blocking::get(url)?.bytes()?;
-        let archive = resp.to_vec();
+        let resp = client.get(url).send()?.error_for_status()?;
+        Ok(resp.bytes()?.to_vec())
+    }
 
-        let buf = io::Cursor::new(archive);
-        if asset.ends_with(".zip") {
-            zip_extract::extract(buf, path, true)?;
+    /// `install` downloads version `v` of Vale from `releases`, checks it
+    /// against the checksums published with it, and puts it in place.
+    fn install(&self, releases: &str, v: &str) -> Result<(), Error> {
+        let kind = if self.arch.starts_with("Windows") {
+            "zip"
         } else {
-            Archive::new(GzDecoder::new(buf)).unpack(path)?;
+            "tar.gz"
+        };
+        let asset = format!("vale_{}_{}.{}", v, self.arch, kind);
+
+        let sums = Self::download(&format!("{releases}/v{v}/vale_{v}_checksums.txt"))?;
+        let Some(want) = Self::checksum_of(&String::from_utf8(sums)?, &asset) else {
+            return Err(Error::from(format!(
+                "Vale v{} has no build for {}.",
+                v, self.arch
+            )));
+        };
+
+        let archive = Self::download(&format!("{releases}/v{v}/{asset}"))?;
+        if format!("{:x}", Sha256::digest(&archive)) != want {
+            return Err(Error::from(format!(
+                "The download of {asset} doesn't match its checksum."
+            )));
         }
 
-        Ok(())
+        let exe = if kind == "zip" {
+            Self::unzip(archive, "vale.exe")?
+        } else {
+            Self::untar(archive, "vale")?
+        };
+        self.place(&exe)
+    }
+
+    /// `checksum_of` finds a file's SHA-256 in a list of `<sum>  <name>`.
+    fn checksum_of(sums: &str, name: &str) -> Option<String> {
+        sums.lines().find_map(|line| {
+            let (sum, file) = line.split_once(char::is_whitespace)?;
+            (file.trim().trim_start_matches('*') == name).then(|| sum.to_lowercase())
+        })
+    }
+
+    /// The binary is all we need from an archive, so nothing else is written.
+    fn untar(archive: Vec<u8>, name: &str) -> Result<Vec<u8>, Error> {
+        for entry in Archive::new(GzDecoder::new(Cursor::new(archive))).entries()? {
+            let mut entry = entry?;
+            if entry.header().entry_type().is_file() && entry.path()?.ends_with(name) {
+                let mut exe = Vec::new();
+                entry.read_to_end(&mut exe)?;
+                return Ok(exe);
+            }
+        }
+        Err(Error::from(format!("The download has no '{name}'.")))
+    }
+
+    fn unzip(archive: Vec<u8>, name: &str) -> Result<Vec<u8>, Error> {
+        let mut zip = zip::ZipArchive::new(Cursor::new(archive))?;
+        let mut exe = Vec::new();
+        zip.by_name(name)?.read_to_end(&mut exe)?;
+        Ok(exe)
+    }
+
+    /// `place` swaps the managed binary for `exe` in one step: a lint may be
+    /// running the old one.
+    fn place(&self, exe: &[u8]) -> Result<(), Error> {
+        std::fs::create_dir_all(&self.managed_bin)?;
+
+        let mut file = NamedTempFile::new_in(&self.managed_bin)?;
+        file.write_all(exe)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        }
+
+        // Windows won't replace a running binary, but will rename it.
+        let old = self.managed_exe.with_extension("old");
+        if cfg!(windows) && self.managed_exe.exists() {
+            let _ = std::fs::remove_file(&old);
+            std::fs::rename(&self.managed_exe, &old)?;
+        }
+        let placed = file.into_temp_path().persist(&self.managed_exe);
+        if placed.is_err() && cfg!(windows) {
+            let _ = std::fs::rename(&old, &self.managed_exe);
+        }
+        placed.map_err(|e| Error::Io(e.error))
     }
 }
 
@@ -735,5 +792,189 @@ mod tests {
     fn config_without_styles() {
         let cfg: ValeConfig = serde_json::from_str("{}").unwrap();
         assert!(cfg.styles_paths().is_empty());
+    }
+
+    /// Serves `files` over HTTP, and a 404 for the rest.
+    fn serve(files: Vec<(String, Vec<u8>)>) -> String {
+        use std::io::{BufRead, BufReader};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let lines: Vec<String> = BufReader::new(&stream)
+                    .lines()
+                    .map(|l| l.unwrap())
+                    .take_while(|l| !l.is_empty())
+                    .collect();
+                let path = lines[0].split(' ').nth(1).unwrap();
+                let (status, body) = match files.iter().find(|(name, _)| name == path) {
+                    Some((_, body)) => ("200 OK", body.as_slice()),
+                    None => ("404 Not Found", b"no such page".as_slice()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        base
+    }
+
+    fn tarball(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        for (name, body) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, name, *body).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn zipball(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, body) in files {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(body).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn an_install_is_checked_and_put_in_place() {
+        let tar = tarball(&[("README.md", b"docs"), ("vale", b"new vale")]);
+        let zip = zipball(&[("README.md", b"docs"), ("vale.exe", b"new vale")]);
+        let sum = |body: &[u8]| format!("{:x}", Sha256::digest(body));
+
+        for (arch, asset, archive, listed, want) in [
+            (
+                "Linux_64-bit",
+                "vale_9.0.0_Linux_64-bit.tar.gz",
+                &tar,
+                sum(&tar),
+                Ok(()),
+            ),
+            (
+                "Windows_64-bit",
+                "vale_9.0.0_Windows_64-bit.zip",
+                &zip,
+                sum(&zip),
+                Ok(()),
+            ),
+            (
+                "Linux_64-bit",
+                "vale_9.0.0_Linux_64-bit.tar.gz",
+                &tar,
+                sum(b"something else"),
+                Err("doesn't match its checksum"),
+            ),
+            (
+                "Linux_386",
+                "vale_9.0.0_Linux_64-bit.tar.gz",
+                &tar,
+                sum(&tar),
+                Err("has no build for Linux_386"),
+            ),
+        ] {
+            let base = serve(vec![
+                (
+                    "/v9.0.0/vale_9.0.0_checksums.txt".to_string(),
+                    format!("{}  other.zip\n{listed}  {asset}\n", sum(b"")).into_bytes(),
+                ),
+                (format!("/v9.0.0/{asset}"), archive.clone()),
+            ]);
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("vale_bin");
+            std::fs::create_dir(&bin).unwrap();
+            let mut mgr = ValeManager::new();
+            mgr.arch = arch.to_string();
+            mgr.managed_exe = bin.join("vale");
+            mgr.managed_bin = bin.clone();
+            std::fs::write(&mgr.managed_exe, "old vale").unwrap();
+
+            let got = mgr.install(&base, "9.0.0");
+            let now = std::fs::read_to_string(&mgr.managed_exe).unwrap();
+            match want {
+                Ok(()) => {
+                    got.unwrap();
+                    assert_eq!(now, "new vale");
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&mgr.managed_exe).unwrap().permissions();
+                        assert_eq!(mode.mode() & 0o777, 0o755);
+                    }
+                }
+                Err(message) => {
+                    let err = got.unwrap_err().to_string();
+                    assert!(err.contains(message), "{err}");
+                    // The one we had is still there.
+                    assert_eq!(now, "old vale");
+                }
+            }
+            assert!(!bin.join("README.md").exists());
+        }
+    }
+
+    #[test]
+    fn an_error_page_is_not_a_download() {
+        let err = ValeManager::download(&format!("{}/nope", serve(vec![]))).unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
+    }
+
+    #[test]
+    fn misspellings_are_told_from_other_actions() {
+        for (action, want) in [
+            (r#"{"Name": "suggest", "Params": ["spellings"]}"#, true),
+            (r#"{"Name": "suggest", "Params": null}"#, true),
+            (r#"{"Name": "suggest", "Params": ["script.tengo"]}"#, false),
+            (r#"{"Name": "remove", "Params": null}"#, false),
+            (r#"{"Name": "", "Params": null}"#, false),
+        ] {
+            let alert: ValeAlert = serde_json::from_str(&format!(
+                r#"{{"Action": {action}, "Check": "", "Match": "x", "Description": "",
+                    "Link": "", "Line": 1, "Span": [1, 1], "Severity": "", "Message": ""}}"#
+            ))
+            .unwrap();
+            assert_eq!(alert.is_misspelling(), want, "{action}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_vale_gives_its_reason() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let run = |script: &str| {
+            let exe = dir.path().join("vale");
+            std::fs::write(&exe, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ValeManager::new().pinned_to(Some(exe))
+        };
+        let none = String::new;
+
+        let err = run("echo 'bad config' >&2; exit 2").config(none(), none());
+        assert_eq!(err.unwrap_err().to_string(), "bad config");
+
+        let err = run("echo '{\"Pattern\": \"\"}'").compile(none(), none(), none());
+        assert!(err.unwrap_err().to_string().contains("no pattern"));
+
+        // Neither of these is a version, and neither stops the server.
+        for script in ["echo usage", "exit 1"] {
+            assert!(run(script).version(false).is_err());
+        }
+        assert_eq!(
+            run("echo 'vale version v3.1.0'").version(false).unwrap(),
+            "3.1.0"
+        );
     }
 }

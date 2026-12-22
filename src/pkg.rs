@@ -1,4 +1,5 @@
-use reqwest;
+use std::time::Duration;
+
 use serde::Deserialize;
 
 use crate::error::Error;
@@ -13,7 +14,11 @@ pub struct Package {
 }
 
 pub async fn fetch() -> Result<Vec<Package>, Error> {
-    let resp = reqwest::get(PKGS).await?;
-    let info: Vec<Package> = resp.json().await?;
-    Ok(info)
+    // Someone is waiting on a completion.
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+
+    let resp = client.get(PKGS).send().await?.error_for_status()?;
+    Ok(resp.json().await?)
 }

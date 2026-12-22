@@ -1,8 +1,7 @@
 all: build
 
 release:
-	git tag $(tag)
-	git push origin $(tag)
+	cargo release patch --execute
 
 build:
 	cargo build --release

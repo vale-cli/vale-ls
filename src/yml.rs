@@ -1,9 +1,7 @@
 use std::borrow::Cow;
 
 use tower_lsp::lsp_types::*;
-use yaml_rust::YamlLoader;
-
-use crate::error::Error;
+use yaml_rust2::YamlLoader;
 
 pub enum Extends {
     Existence,
@@ -37,15 +35,15 @@ fn vec_to_completions(vec: Vec<&str>) -> Vec<CompletionItem> {
 }
 
 impl Rule {
-    pub(crate) fn new(rule_path: &str) -> Result<Rule, Error> {
-        let src = std::fs::read_to_string(rule_path)?;
-        match YamlLoader::load_from_str(&src) {
+    /// Reads a rule from its text: what the editor holds, saved or not.
+    pub(crate) fn new(src: &str) -> Rule {
+        match YamlLoader::load_from_str(src) {
             Ok(docs) => {
-                if docs.len() < 1 {
-                    return Ok(Rule {
+                if docs.is_empty() {
+                    return Rule {
                         extends: Extends::Invalid,
                         source: "".to_string(),
-                    });
+                    };
                 }
                 let doc = docs[0].clone();
                 let extends = match doc["extends"].as_str().unwrap_or("invalid") {
@@ -63,15 +61,15 @@ impl Rule {
                     "script" => Extends::Script,
                     _ => Extends::Invalid,
                 };
-                Ok(Rule {
+                Rule {
                     extends,
                     source: doc["link"].as_str().unwrap_or("").to_string(),
-                })
+                }
             }
-            Err(_) => Ok(Rule {
+            Err(_) => Rule {
                 extends: Extends::Invalid,
                 source: "".to_string(),
-            }),
+            },
         }
     }
 
@@ -79,7 +77,7 @@ impl Rule {
         self.source.clone()
     }
 
-    pub(crate) fn complete(&self, line: &str) -> Result<Vec<CompletionItem>, Error> {
+    pub(crate) fn complete(&self, line: &str) -> Vec<CompletionItem> {
         let mut completions = Vec::new();
 
         if line.contains("extends:") {
@@ -101,25 +99,7 @@ impl Rule {
             completions = vec_to_completions(vec!["suggestion", "warning", "error"]);
         }
 
-        Ok(completions)
-    }
-
-    pub(crate) fn can_compile(&self) -> bool {
-        match self.extends {
-            Extends::Existence => true,
-            Extends::Substitution => true,
-            Extends::Occurrence => true,
-            Extends::Repetition => true,
-            Extends::Consistency => true,
-            Extends::Conditional => true,
-            Extends::Capitalization => true,
-            Extends::Metric => false,
-            Extends::Readability => false,
-            Extends::Spelling => false,
-            Extends::Sequence => false,
-            Extends::Script => false,
-            Extends::Invalid => false,
-        }
+        completions
     }
 
     /// Returns the documentation for a given token, if it exists.

@@ -1,4 +1,3 @@
-use reqwest;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -33,10 +32,8 @@ pub(crate) fn upload(pattern: String) -> Result<Regex101Session, Error> {
     let resp = reqwest::blocking::Client::new()
         .post("https://regex101.com/api/regex")
         .json(&body)
-        .send()?;
+        .send()?
+        .error_for_status()?;
 
-    let body = resp.text()?;
-    let session: Regex101Session = serde_json::from_str(&body)?;
-
-    Ok(session)
+    Ok(resp.json()?)
 }

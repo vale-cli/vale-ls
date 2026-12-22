@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use regex::Regex;
@@ -49,7 +48,8 @@ pub fn key_to_info(key: &str) -> Option<&str> {
 
 pub async fn complete(line: &str, styles: Vec<PathBuf>) -> Result<Vec<CompletionItem>, Error> {
     let mut completions = Vec::new();
-    let re = Regex::new(r"\w+\.\w+ =").unwrap();
+    // `Style.Rule =`, in names that may hold a hyphen, as `write-good` does.
+    let re = Regex::new(r"^\s*[^\s=]+\.[^\s=]+\s*=").unwrap();
 
     if line.contains("BasedOnStyles") {
         completions = get_styles(line, styles)?;
@@ -78,13 +78,20 @@ pub async fn complete(line: &str, styles: Vec<PathBuf>) -> Result<Vec<Completion
     Ok(completions)
 }
 
+/// `lists` reports whether `name` is among the values on `line`. It has to be
+/// one in full: a line with `Google` doesn't have `Go`.
+fn lists(line: &str, name: &str) -> bool {
+    line.split(|c: char| c == '=' || c == ',' || c.is_whitespace())
+        .any(|value| value == name)
+}
+
 async fn get_pkgs(line: &str) -> Result<Vec<CompletionItem>, Error> {
     let pkgs: Vec<pkg::Package> = pkg::fetch().await?;
 
     let completions = pkgs
         .into_iter()
-        .filter(|v| !line.contains(&v.name))
-        .map(|v| utils::pkg_to_completion(v))
+        .filter(|v| !lists(line, &v.name))
+        .map(utils::pkg_to_completion)
         .collect();
 
     Ok(completions)
@@ -96,8 +103,8 @@ fn get_vocab(line: &str, styles: Vec<PathBuf>) -> Result<Vec<CompletionItem>, Er
     let completions = p
         .get_vocab()?
         .into_iter()
-        .filter(|v| !line.contains(&v.name))
-        .map(|v| utils::entry_to_completion(v))
+        .filter(|v| !lists(line, &v.name))
+        .map(utils::entry_to_completion)
         .collect();
 
     Ok(completions)
@@ -109,8 +116,8 @@ fn get_styles(line: &str, styles: Vec<PathBuf>) -> Result<Vec<CompletionItem>, E
     let completions = p
         .get_styles()?
         .into_iter()
-        .filter(|v| !line.contains(&v.name))
-        .map(|v| utils::entry_to_completion(v))
+        .filter(|v| !lists(line, &v.name))
+        .map(utils::entry_to_completion)
         .collect();
 
     Ok(completions)
@@ -119,20 +126,20 @@ fn get_styles(line: &str, styles: Vec<PathBuf>) -> Result<Vec<CompletionItem>, E
 fn rule_options() -> Vec<CompletionItem> {
     let mut completions = Vec::new();
 
-    let options = HashMap::from([
+    let options = [
         ("YES", "Enable the given rule in this scope."),
         ("NO", "Disable the given rule in this scope."),
         ("suggestion", "Set the severity to 'suggestion'."),
         ("warning", "Set the severity to 'warning'."),
         ("error", "Set the severity to 'error'."),
-    ]);
+    ];
 
     for (key, value) in options {
         completions.push(CompletionItem {
             label: key.to_string(),
             kind: Some(CompletionItemKind::VALUE),
             label_details: Some(CompletionItemLabelDetails {
-                description: Some(format!("{}", value)),
+                description: Some(value.to_string()),
                 ..CompletionItemLabelDetails::default()
             }),
             ..CompletionItem::default()
@@ -181,6 +188,31 @@ mod tests {
         }
         for path in ["/a/README.md", "/a/.vale.ini.bak", "/a/vale/W.yml"] {
             assert!(!is_config(path), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn completions_leave_out_only_what_is_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        for style in ["Go", "Google", "write-good"] {
+            std::fs::create_dir(dir.path().join(style)).unwrap();
+        }
+        let labels = |line: &'static str| {
+            let roots = vec![dir.path().to_path_buf()];
+            async move {
+                let items = complete(line, roots).await.unwrap();
+                let mut labels: Vec<_> = items.into_iter().map(|i| i.label).collect();
+                labels.sort();
+                labels
+            }
+        };
+
+        assert_eq!(
+            labels("BasedOnStyles = Vale, Google, ").await,
+            ["Go", "write-good"]
+        );
+        for line in ["Vale.Spelling = ", "write-good.E-Prime=", "A.B ="] {
+            assert_eq!(labels(line).await.len(), 5, "{line}");
         }
     }
 }

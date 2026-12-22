@@ -6,7 +6,7 @@ pub enum Error {
     #[error(transparent)]
     Io(#[from] ::std::io::Error),
     #[error(transparent)]
-    Zip(#[from] ::zip_extract::ZipExtractError),
+    Zip(#[from] ::zip::result::ZipError),
     #[error(transparent)]
     Http(#[from] ::reqwest::Error),
     #[error(transparent)]

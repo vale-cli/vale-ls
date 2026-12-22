@@ -3,102 +3,10 @@
 //! a canned alert, and for `fix`, a canned answer.
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+mod common;
 
+use common::{fake_vale, uri, Server};
 use serde_json::{json, Value};
-
-struct Server {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next: u64,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Server {
-    fn start(vale: &Path, root: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_vale-ls"))
-            .arg("--vale-binary")
-            .arg(vale)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut server = Server {
-            stdin: child.stdin.take().unwrap(),
-            stdout: BufReader::new(child.stdout.take().unwrap()),
-            child,
-            next: 0,
-        };
-        server.ask(
-            "initialize",
-            json!({"capabilities": {}, "processId": null, "rootUri": uri(root)}),
-        );
-        server.tell("initialized", json!({}));
-        server
-    }
-
-    fn write(&mut self, msg: Value) {
-        let body = msg.to_string();
-        write!(self.stdin, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
-        self.stdin.flush().unwrap();
-    }
-
-    fn tell(&mut self, method: &str, params: Value) {
-        self.write(json!({"jsonrpc": "2.0", "method": method, "params": params}));
-    }
-
-    fn ask(&mut self, method: &str, params: Value) -> Value {
-        self.next += 1;
-        let id = self.next;
-        self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        self.until(|msg| msg["id"] == id && msg.get("method").is_none())["result"].clone()
-    }
-
-    fn until(&mut self, done: impl Fn(&Value) -> bool) -> Value {
-        loop {
-            let mut len = 0;
-            loop {
-                let mut line = String::new();
-                let read = self.stdout.read_line(&mut line).unwrap();
-                assert!(read > 0, "the server stopped");
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
-                    len = n.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0; len];
-            self.stdout.read_exact(&mut body).unwrap();
-            let msg: Value = serde_json::from_slice(&body).unwrap();
-            if done(&msg) {
-                return msg;
-            }
-        }
-    }
-}
-
-fn uri(path: &Path) -> String {
-    format!("file://{}", path.display())
-}
-
-fn fake_vale(dir: &Path, script: &str) -> std::path::PathBuf {
-    let exe = dir.join("vale");
-    std::fs::write(&exe, format!("#!/bin/sh\n{script}\n")).unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    exe
-}
 
 /// Applies an edit as an editor does: columns are UTF-16 units.
 fn apply(text: &str, edit: &Value) -> String {

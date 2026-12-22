@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use clap::Parser;
-use dashmap::DashMap;
 use tower::Service;
 use tower_lsp::jsonrpc::{Request, Response};
 use tower_lsp::{LspService, Server};
@@ -31,13 +30,8 @@ async fn main() {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
 
-    let (service, socket) = LspService::build(|client| Backend {
-        client,
-        document_map: DashMap::new(),
-        param_map: DashMap::new(),
-        cli: ValeManager::with_custom_exe(args.vale_binary),
-        versions: Arc::new(DashMap::new()),
-        config_errors: Arc::new(DashMap::new()),
+    let (service, socket) = LspService::build(|client| {
+        Backend::new(client, ValeManager::with_custom_exe(args.vale_binary))
     })
     .finish();
 

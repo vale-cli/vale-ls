@@ -22,60 +22,47 @@ pub(crate) fn vale_arch() -> String {
     };
     let arch = match env::consts::ARCH {
         "x86_64" => "64-bit",
-        "arm" => "arm64",
         "aarch64" => "arm64",
-        _ => "386",
+        "x86" => "386",
+        other => other,
     };
     format!("{}_{}", platform, arch)
 }
 
-pub(crate) fn position_to_range(p: Position, rope: &Rope) -> Option<Range> {
-    let line = p.line as usize;
-    let index = p.character as usize;
-
+/// `token_at` returns the run of text at `p` that has no whitespace in it,
+/// and where it is. A cursor just past the end of one is still on it.
+pub(crate) fn token_at(p: Position, rope: &Rope) -> Option<(Range, String)> {
     // The cursor may be past the text we hold, or on an empty last line.
-    let context = rope.get_line(line)?;
-    let extent = context.len_chars().checked_sub(1)?;
-    if index > extent + 1 {
+    let line = rope.get_line(p.line as usize)?;
+    let column = p.character as usize;
+    if column > line.len_utf16_cu() {
         return None;
     }
 
-    let mut start = index;
-    while start > 0 && !context.char(start - 1).is_whitespace() {
+    let is_text = |i: usize| line.get_char(i).is_some_and(|c| !c.is_whitespace());
+    let (mut start, mut end) = (line.utf16_cu_to_char(column), line.utf16_cu_to_char(column));
+    while start > 0 && is_text(start - 1) {
         start -= 1;
     }
-
-    let mut end = index;
-    while end < extent && !context.char(end + 1).is_whitespace() {
+    while is_text(end) {
         end += 1;
     }
-
     if start == end {
         return None;
-    } else if end > index {
-        // TODO: Why is this necessary?
-        //
-        // FIXME:
-        //
-        // BasedOnStyles = Vale
-        //                   ^
-        end += 1;
     }
 
-    Some(Range::new(
-        Position::new(line as u32, start as u32),
-        Position::new(line as u32, end as u32),
+    let base = rope.line_to_char(p.line as usize);
+    Some((
+        chars_to_range((base + start, base + end), rope),
+        line.slice(start..end).to_string(),
     ))
 }
 
-pub(crate) fn range_to_token(r: Range, rope: &Rope) -> String {
-    let start = r.start.character as usize;
-    let end = r.end.character as usize;
-
-    let context = rope.line(r.start.line as usize);
-    let token = context.slice(start..end).as_str().unwrap_or("");
-
-    token.to_string()
+/// `find_in_line` returns where `text` first is on a line of `rope`.
+pub(crate) fn find_in_line(text: &str, line: usize, rope: &Rope) -> Option<Range> {
+    let source = rope.get_line(line)?.to_string();
+    let start = rope.line_to_char(line) + source[..source.find(text)?].chars().count();
+    Some(chars_to_range((start, start + text.chars().count()), rope))
 }
 
 /// `locate` returns where an alert's match is in `rope`, in characters, or
@@ -145,12 +132,12 @@ pub(crate) fn widen_removal((start, end): (usize, usize), rope: &Rope) -> (usize
 
     if rope.get_char(end) == Some(' ') {
         let before = rope.chars_at(start).reversed().find(|c| !marks(c));
-        if before.map_or(true, |c| c.is_whitespace() || "([{<“‘—–-/".contains(c)) {
+        if before.is_none_or(|c| c.is_whitespace() || "([{<“‘—–-/".contains(c)) {
             return (start, end + 1);
         }
     } else if start > 0 && rope.char(start - 1) == ' ' {
         let after = rope.chars_at(end).find(|c| !marks(c));
-        if after.map_or(true, |c| c.is_whitespace() || ".,;:!?)]}>”’…—–".contains(c)) {
+        if after.is_none_or(|c| c.is_whitespace() || ".,;:!?)]}>”’…—–".contains(c)) {
             return (start - 1, end);
         }
     }
@@ -205,16 +192,11 @@ pub(crate) fn alert_to_diagnostic(alert: &vale::ValeAlert, rope: &Rope) -> Diagn
         related_information: None,
         code_description: None,
         tags: None,
-        data: Some(serde_json::to_value(alert).unwrap()),
+        data: serde_json::to_value(alert).ok(),
     };
 
-    if alert.link != "" {
-        let uri = Url::from_str(&alert.link);
-        if uri.is_ok() {
-            d.code_description = Some(CodeDescription {
-                href: Some(uri.unwrap()).unwrap(),
-            });
-        }
+    if let Ok(href) = Url::from_str(&alert.link) {
+        d.code_description = Some(CodeDescription { href });
     }
 
     d
@@ -232,15 +214,18 @@ pub(crate) fn error_to_diagnostic(err: &vale::ValeError) -> Option<(Url, Diagnos
 
     let line = err.line - 1;
     let start = err.span.saturating_sub(1);
-    let end = std::fs::read_to_string(&err.path)
-        .ok()
-        .and_then(|src| {
-            src.lines()
-                .nth(line as usize)
-                .map(|l| l.chars().count() as u32)
-        })
-        .filter(|&len| len > start)
-        .unwrap_or(start + 1);
+    let rope = Rope::from_str(&std::fs::read_to_string(&err.path).unwrap_or_default());
+    let end = rope
+        .get_line(line as usize)
+        .map(|l| l.to_string().trim_end().chars().count() as u32)
+        .filter(|&len| len > start);
+    let range = match end {
+        Some(end) => {
+            let base = rope.line_to_char(line as usize);
+            chars_to_range((base + start as usize, base + end as usize), &rope)
+        }
+        None => Range::new(Position::new(line, start), Position::new(line, start + 1)),
+    };
 
     let code = if err.code.is_empty() {
         "E201"
@@ -250,16 +235,7 @@ pub(crate) fn error_to_diagnostic(err: &vale::ValeError) -> Option<(Url, Diagnos
     Some((
         uri,
         Diagnostic {
-            range: Range {
-                start: Position {
-                    line,
-                    character: start,
-                },
-                end: Position {
-                    line,
-                    character: end,
-                },
-            },
+            range,
             severity: Some(DiagnosticSeverity::ERROR),
             code: Some(NumberOrString::String(code.to_string())),
             source: Some("vale-ls".to_string()),
@@ -310,6 +286,16 @@ mod tests {
         assert_eq!((d.range.start.line, d.range.start.character), (3, 22));
         assert_eq!(d.range.end.character, 26);
         assert_eq!(d.code, Some(NumberOrString::String("E201".to_string())));
+
+        // Vale counts characters, and LSP doesn't.
+        std::fs::write(&ini, "a\nb = 🎉🎉 Nope\n").unwrap();
+        let err = vale::ValeError {
+            line: 2,
+            span: 8,
+            ..err
+        };
+        let (_, d) = error_to_diagnostic(&err).unwrap();
+        assert_eq!((d.range.start.character, d.range.end.character), (9, 13));
 
         let runtime = vale::ValeError {
             path: String::new(),
@@ -401,15 +387,30 @@ mod tests {
     }
 
     #[test]
-    fn a_cursor_outside_the_text_has_no_token() {
-        let rope = Rope::from_str("Vocab = X\n");
-        for (line, character) in [(1, 0), (9, 0), (0, 99)] {
-            assert_eq!(
-                position_to_range(Position::new(line, character), &rope),
-                None
-            );
+    fn a_token_is_found_from_anywhere_on_it() {
+        let rope = Rope::from_str("Vocab = X\n🎉 View = é\nlast");
+        for (line, character, want) in [
+            (0, 0, Some(("Vocab", 0, 5))),
+            (0, 4, Some(("Vocab", 0, 5))),
+            (0, 5, Some(("Vocab", 0, 5))),
+            (0, 8, Some(("X", 8, 9))),
+            (1, 3, Some(("View", 3, 7))),
+            (1, 6, Some(("View", 3, 7))),
+            (1, 10, Some(("é", 10, 11))),
+            (2, 4, Some(("last", 0, 4))),
+            // Outside the text.
+            (0, 99, None),
+            (3, 0, None),
+            (9, 0, None),
+        ] {
+            let got = token_at(Position::new(line, character), &rope);
+            let want = want.map(|(token, start, end)| {
+                let range = Range::new(Position::new(line, start), Position::new(line, end));
+                (range, token.to_string())
+            });
+            assert_eq!(got, want, "{line}:{character}");
         }
-        assert!(position_to_range(Position::new(0, 2), &rope).is_some());
+        assert_eq!(token_at(Position::new(1, 0), &Rope::from_str("a\n")), None);
     }
 
     #[test]
@@ -443,9 +444,9 @@ mod tests {
     fn arch() {
         let arch = vale_arch();
         match env::consts::OS {
-            "windows" => assert_eq!(arch, "Windows_64-bit"),
+            "windows" => assert!(arch == "Windows_64-bit" || arch == "Windows_arm64"),
             "macos" => assert!(arch == "macOS_64-bit" || arch == "macOS_arm64"),
-            _ => assert_eq!(arch, "Linux_64-bit"),
+            _ => assert!(arch == "Linux_64-bit" || arch == "Linux_arm64"),
         }
     }
 }

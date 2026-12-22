@@ -1,46 +1,102 @@
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use dashmap::DashMap;
 use ropey::Rope;
 use serde_json::Value;
+use tokio::sync::Semaphore;
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
+use crate::error::Error;
 use crate::ini;
 use crate::styles;
 use crate::utils;
 use crate::vale;
 use crate::yml;
 
-#[derive(Debug, Clone)]
-struct TextDocumentItem {
-    uri: Url,
-    text: String,
+/// How many documents Vale lints at a time: an editor can open a whole
+/// project at once.
+const MAX_LINTS: usize = 4;
+
+/// What a document is to us.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Config,
+    Rule,
+    Prose,
+}
+
+/// The newest lint asked for of each open document, so that an older one can
+/// tell it has been superseded.
+#[derive(Debug)]
+struct Lints {
+    next: AtomicU64,
+    latest: DashMap<String, u64>,
+    slots: Semaphore,
+}
+
+impl Lints {
+    fn start(&self, uri: &Url) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.latest.insert(uri.to_string(), id);
+        id
+    }
+
+    fn is_latest(&self, uri: &Url, id: u64) -> bool {
+        self.latest.get(uri.as_str()).is_some_and(|v| *v == id)
+    }
+
+    fn forget(&self, uri: &Url) {
+        self.latest.remove(uri.as_str());
+    }
+}
+
+/// What a lint reads.
+enum Source {
+    /// The file on disk.
+    File,
+    /// The text we hold, once the delay passes without another edit.
+    Buffer(Option<i32>, Duration),
 }
 
 #[derive(Debug)]
 pub struct Backend {
-    pub client: Client,
-    pub document_map: DashMap<String, Rope>,
-    pub param_map: DashMap<String, Value>,
-    pub cli: vale::ValeManager,
-    /// The newest version we've seen of each open document, so that a
-    /// debounced lint can tell whether it's already been superseded.
-    pub versions: Arc<DashMap<String, i32>>,
+    client: Client,
+    /// The text of each open document. A guard from this map must not be held
+    /// across an `await`: an edit arriving meanwhile would wait on it, and
+    /// block the task that has to run for it to be released.
+    document_map: DashMap<String, Rope>,
+    param_map: DashMap<String, Value>,
+    cli: vale::ValeManager,
+    lints: Arc<Lints>,
     /// The files we've placed a Vale error on -- a `.vale.ini` or a rule --
     /// so the next clean lint can clear it.
-    pub config_errors: Arc<DashMap<String, ()>>,
+    config_errors: Arc<DashMap<String, ()>>,
+}
+
+/// `blocking` runs `f` off the async runtime. Vale is a process to wait on,
+/// and downloads go through a client that panics on the runtime.
+async fn blocking<T, F>(f: F) -> std::result::Result<T, Error>
+where
+    T: Send + 'static,
+    F: FnOnce() -> std::result::Result<T, Error> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(result) => result,
+        Err(e) => Err(Error::from(e.to_string())),
+    }
 }
 
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
         self.set_roots(Backend::workspace_roots(&params));
-        self.init(params.initialization_options).await;
+        self.parse_params(params.initialization_options);
         Ok(InitializeResult {
             server_info: None,
             offset_encoding: None,
@@ -106,8 +162,19 @@ impl LanguageServer for Backend {
     }
 
     async fn initialized(&self, _: InitializedParams) {
-        if self.should_sync() {
+        // Not during `initialize`, which the editor waits on.
+        let (install, sync) = (self.should_install(), self.should_sync());
+        if install {
+            self.install().await;
+        }
+        if sync {
             self.do_sync().await;
+        }
+        if install || sync {
+            // Documents opened meanwhile had no Vale, or not all its styles.
+            for uri in self.open_documents() {
+                self.start_lint(uri, Source::File);
+            }
         }
         self.client
             .log_message(MessageType::INFO, "initialized!")
@@ -119,37 +186,43 @@ impl LanguageServer for Backend {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
-        self.on_change(TextDocumentItem {
-            uri: params.text_document.uri,
-            text: params.text_document.text,
-        })
-        .await
+        self.update(&params.text_document.uri, &params.text_document.text);
+        self.start_lint(params.text_document.uri, Source::File);
     }
 
-    async fn did_change(&self, mut params: DidChangeTextDocumentParams) {
+    async fn did_change(&self, params: DidChangeTextDocumentParams) {
+        // Each change holds the full text, so only the last one matters.
+        let Some(change) = params.content_changes.into_iter().last() else {
+            return;
+        };
         let uri = params.text_document.uri;
-        let text = std::mem::take(&mut params.content_changes[0].text);
+        self.update(&uri, &change.text);
 
-        self.update(TextDocumentItem {
-            uri: uri.clone(),
-            text: text.clone(),
-        });
-
-        self.schedule_lint(uri, text, params.text_document.version);
-    }
-
-    async fn did_save(&self, params: DidSaveTextDocumentParams) {
-        if params.text.is_some() {
-            self.on_change(TextDocumentItem {
-                uri: params.text_document.uri,
-                text: params.text.unwrap(),
-            })
-            .await
+        // Waiting for a save means diagnostics lag behind the buffer, which
+        // breaks editor workflows that gate on a clean document.
+        if self.should_lint_on_change() {
+            let source = Source::Buffer(Some(params.text_document.version), self.debounce());
+            self.start_lint(uri, source);
         }
     }
 
+    async fn did_save(&self, params: DidSaveTextDocumentParams) {
+        // The text is what we have if the client didn't send it.
+        if let Some(text) = params.text {
+            self.update(&params.text_document.uri, &text);
+        }
+        self.start_lint(params.text_document.uri, Source::File);
+    }
+
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
-        self.document_map.remove(params.text_document.uri.as_str());
+        let uri = params.text_document.uri;
+        self.document_map.remove(uri.as_str());
+        self.lints.forget(&uri);
+
+        // An error in the configuration stays: it holds up other documents.
+        if !self.config_errors.contains_key(uri.as_str()) {
+            self.client.publish_diagnostics(uri, vec![], None).await;
+        }
     }
 
     async fn execute_command(&self, params: ExecuteCommandParams) -> Result<Option<Value>> {
@@ -167,97 +240,65 @@ impl LanguageServer for Backend {
 
     async fn document_link(&self, params: DocumentLinkParams) -> Result<Option<Vec<DocumentLink>>> {
         let uri = params.text_document.uri;
-        let ext = self.get_ext(uri.clone());
-
-        let text = self.document_map.get(uri.as_str());
-
-        if ext == "yml" && text.is_some() {
-            let rule = yml::Rule::new(uri.to_file_path().unwrap().to_str().unwrap());
-            if rule.is_ok() {
-                let link = rule.unwrap().source();
-                let text = text.unwrap();
-
-                let target = Url::parse(link.as_str());
-                if target.is_err() {
-                    self.client
-                        .show_message(MessageType::ERROR, "link has Invalid URL")
-                        .await;
-                    return Ok(None);
-                }
-
-                let mut links = Vec::new();
-                for (i, line) in text.lines().enumerate() {
-                    let candidate = line.as_str();
-                    if candidate.is_none() {
-                        continue;
-                    }
-                    let lt = candidate.unwrap();
-                    let sp = lt.find(link.as_str());
-                    if sp.is_some() {
-                        let start = Position::new(i as u32, sp.unwrap() as u32);
-                        let end = Position::new(i as u32, link.len() as u32 + sp.unwrap() as u32);
-                        links.push(DocumentLink {
-                            range: Range::new(start, end),
-                            target: Some(target.unwrap()),
-                            tooltip: None,
-                            data: None,
-                        });
-
-                        break;
-                    }
-                }
-
-                return Ok(Some(links));
-            }
+        let Some(rope) = self.open_text(&uri) else {
+            return Ok(None);
+        };
+        if self.kind_of(&uri).await != Kind::Rule {
+            return Ok(None);
         }
 
-        Ok(None)
+        // A rule needn't have a link.
+        let link = yml::Rule::new(&rope.to_string()).source();
+        let Ok(target) = Url::parse(&link) else {
+            return Ok(None);
+        };
+
+        // Its message may have the same address, so `link` comes first.
+        let on_line = |i| utils::find_in_line(&link, i, &rope);
+        let is_link = |i: &usize| rope.line(*i).to_string().starts_with("link:");
+        let range = (0..rope.len_lines())
+            .filter(is_link)
+            .find_map(on_line)
+            .or_else(|| (0..rope.len_lines()).find_map(on_line));
+
+        Ok(range.map(|range| {
+            vec![DocumentLink {
+                range,
+                target: Some(target),
+                tooltip: None,
+                data: None,
+            }]
+        }))
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
         let uri = params.text_document_position_params.text_document.uri;
-
-        let ext = self.get_ext(uri.clone());
-        if ext.is_empty() || self.document_map.get(uri.as_str()).is_none() {
+        let Some(rope) = self.open_text(&uri) else {
             return Ok(None);
-        }
+        };
+
         let pos = params.text_document_position_params.position;
-
-        let rope = self.document_map.get(uri.as_str()).unwrap();
-        let span = utils::position_to_range(pos, &rope);
-
-        if span.is_none() {
+        let Some((range, token)) = utils::token_at(pos, &rope) else {
             return Ok(None);
-        }
-        let range = span.unwrap();
+        };
 
-        let token = utils::range_to_token(range, &rope);
-        if ext == "ini" && ini::key_to_info(&token).is_some() {
-            return Ok(Some(Hover {
-                contents: HoverContents::Markup(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: ini::key_to_info(&token).unwrap().to_string(),
-                }),
-                range: Some(range),
-            }));
-        } else if ext == "yml" && uri.to_file_path().is_ok() {
-            let rule = yml::Rule::new(uri.to_file_path().unwrap().to_str().unwrap());
-            if rule.is_ok() {
-                let info = rule.unwrap();
-                let desc = info.token_info(&token);
-                if desc.is_some() {
-                    return Ok(Some(Hover {
-                        contents: HoverContents::Markup(MarkupContent {
-                            kind: MarkupKind::Markdown,
-                            value: desc.unwrap().to_string(),
-                        }),
-                        range: Some(range),
-                    }));
-                }
-            }
-        }
+        let info = match self.kind_of(&uri).await {
+            // `Key=value` is one token.
+            Kind::Config => ini::key_to_info(token.split('=').next().unwrap_or(&token))
+                .map(|info| info.to_string()),
+            Kind::Rule => yml::Rule::new(&rope.to_string())
+                .token_info(&token)
+                .map(|info| info.to_string()),
+            Kind::Prose => None,
+        };
 
-        Ok(None)
+        Ok(info.map(|value| Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value,
+            }),
+            range: Some(range),
+        }))
     }
 
     async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
@@ -293,56 +334,38 @@ impl LanguageServer for Backend {
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         let uri = params.text_document_position.text_document.uri;
-
-        let ext = self.get_ext(uri.clone());
-        if ext.is_empty() || self.document_map.get(uri.as_str()).is_none() {
-            return Ok(None);
-        }
-
         let position = params.text_document_position.position;
-        let rope = self.document_map.get(uri.as_str()).unwrap();
-
-        let Some(context) = rope.get_line(position.line as usize) else {
+        let Some(rope) = self.open_text(&uri) else {
             return Ok(None);
         };
-        let line = context.as_str().to_owned().unwrap_or("");
-
-        let config = self.vale().config(self.config_path(), self.root_for(&uri));
-        if config.is_err() {
+        let Some(line) = rope.get_line(position.line as usize) else {
             return Ok(None);
-        }
+        };
+        let line = line.to_string();
 
-        let styles = config.unwrap().styles_paths();
-        match ext.as_str() {
-            "ini" => match ini::complete(line, styles).await {
-                Ok(computed) => {
-                    return Ok(Some(CompletionResponse::Array(computed)));
-                }
-                Err(err) => {
-                    self.client
-                        .log_message(MessageType::ERROR, format!("Error: {}", err))
-                        .await;
-                }
-            },
-            "yml" => {
-                let rule = yml::Rule::new(uri.to_file_path().unwrap().to_str().unwrap());
-                if rule.is_ok() {
-                    match rule.unwrap().complete(line) {
-                        Ok(computed) => {
-                            return Ok(Some(CompletionResponse::Array(computed)));
-                        }
-                        Err(err) => {
-                            self.client
-                                .log_message(MessageType::ERROR, format!("Error: {}", err))
-                                .await;
-                        }
-                    }
-                }
+        let computed = match self.kind_of(&uri).await {
+            Kind::Config => {
+                // Not every key needs these, and a config being written
+                // doesn't always load.
+                let styles = match self.config_for(&uri).await {
+                    Ok(config) => config.styles_paths(),
+                    Err(_) => vec![],
+                };
+                ini::complete(&line, styles).await
             }
-            _ => {}
-        }
+            Kind::Rule => Ok(yml::Rule::new(&rope.to_string()).complete(&line)),
+            Kind::Prose => return Ok(None),
+        };
 
-        Ok(None)
+        match computed {
+            Ok(computed) => Ok(Some(CompletionResponse::Array(computed))),
+            Err(err) => {
+                self.client
+                    .log_message(MessageType::ERROR, format!("Error: {}", err))
+                    .await;
+                Ok(None)
+            }
+        }
     }
 
     async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
@@ -353,8 +376,7 @@ impl LanguageServer for Backend {
         let uri = params.text_document.uri;
 
         // Config and rule files aren't prose; counting their words is noise.
-        let ext = self.get_ext(uri.clone());
-        if ext == "ini" || ext == "yml" {
+        if self.kind_of(&uri).await != Kind::Prose {
             return Ok(None);
         }
 
@@ -365,9 +387,8 @@ impl LanguageServer for Backend {
 
         // Vale exits non-zero for formats it can't parse, which just means
         // there's nothing to report here.
-        let metrics = match self.vale().metrics(fp, self.config_path()) {
-            Ok(metrics) => metrics,
-            Err(_) => return Ok(None),
+        let Ok(metrics) = self.metrics(fp).await else {
+            return Ok(None);
         };
 
         let title = utils::metrics_summary(&metrics);
@@ -392,8 +413,9 @@ impl LanguageServer for Backend {
         // A position usually carries more than one alert, and only some of
         // them are fixable -- so looking at the first one alone hid whatever
         // the others had to offer.
+        let mut vocabs = None;
         for diagnostic in params.context.diagnostics.iter() {
-            actions.append(&mut self.actions_for(&params, diagnostic).await);
+            actions.append(&mut self.actions_for(&params, diagnostic, &mut vocabs).await);
         }
 
         if actions.is_empty() {
@@ -405,55 +427,78 @@ impl LanguageServer for Backend {
 }
 
 impl Backend {
-    async fn on_change(&self, params: TextDocumentItem) {
-        let uri = params.uri.clone();
-        self.update(params);
-        self.lint(&uri).await;
+    pub fn new(client: Client, cli: vale::ValeManager) -> Backend {
+        Backend {
+            client,
+            document_map: DashMap::new(),
+            param_map: DashMap::new(),
+            cli,
+            lints: Arc::new(Lints {
+                next: AtomicU64::new(0),
+                latest: DashMap::new(),
+                slots: Semaphore::new(MAX_LINTS),
+            }),
+            config_errors: Arc::new(DashMap::new()),
+        }
     }
 
-    /// `schedule_lint` lints an edited buffer once the typing settles.
+    /// `start_lint` has Vale lint `uri` in the background and publishes what
+    /// it reports, unless a newer lint is asked for or the document is closed
+    /// first.
     ///
-    /// Waiting for a save means diagnostics lag behind the buffer, which
-    /// breaks editor workflows that gate on a clean document. Linting every
-    /// keystroke would spawn a Vale process per character, so a later edit
-    /// cancels the one in flight.
-    fn schedule_lint(&self, uri: Url, text: String, version: i32) {
-        if !self.should_lint_on_change() {
-            return;
-        }
+    /// Vale reads a `Source::File` from disk; the text we hold is only for
+    /// placing what it reports.
+    fn start_lint(&self, uri: Url, source: Source) {
+        let id = self.lints.start(&uri);
+        let rope = self.text_of(&uri).unwrap_or_default();
 
-        let fp = match uri.to_file_path() {
-            Ok(fp) => fp,
-            Err(_) => return,
-        };
-
-        self.versions.insert(uri.to_string(), version);
-
-        let versions = self.versions.clone();
+        let lints = self.lints.clone();
         let config_errors = self.config_errors.clone();
         let client = self.client.clone();
         let cli = self.vale();
         let config_path = self.config_path();
         let filter = self.config_filter();
-        let delay = self.debounce();
 
         tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            let rope = Rope::from_str(&text);
+            let Ok(fp) = uri.to_file_path() else {
+                client
+                    .log_message(MessageType::INFO, "No file path found. Is the file saved?")
+                    .await;
+                return;
+            };
 
-            // A newer edit arrived while we waited; it owns the next lint.
-            if versions.get(uri.as_str()).map(|v| *v) != Some(version) {
+            let (buffer, version) = match source {
+                Source::File => (None, None),
+                Source::Buffer(version, delay) => {
+                    tokio::time::sleep(delay).await;
+                    (Some(rope.to_string()), version)
+                }
+            };
+            let typing = buffer.is_some();
+
+            let Ok(_slot) = lints.slots.acquire().await else {
+                return;
+            };
+            if !lints.is_latest(&uri, id) {
                 return;
             }
 
-            let linted =
-                tokio::task::spawn_blocking(move || cli.run_buffer(text, fp, config_path, filter))
-                    .await;
+            if !cli.is_installed() {
+                // Say which binary is missing: a configured path that doesn't
+                // exist is a typo to fix, not a missing install.
+                let message = match cli.custom_exe {
+                    Some(exe) => format!("Configured Vale binary not found: {}", exe.display()),
+                    None => "Vale CLI not installed!".to_string(),
+                };
+                client.log_message(MessageType::WARNING, message).await;
+                return;
+            }
 
-            let result = match linted {
-                Ok(result) => result,
-                Err(_) => return,
-            };
+            let result = blocking(move || match buffer {
+                Some(text) => cli.run_buffer(text, fp, config_path, filter),
+                None => cli.run(fp, config_path, filter),
+            })
+            .await;
 
             match result {
                 Ok(result) => {
@@ -465,112 +510,59 @@ impl Backend {
 
                     Self::clear_errors(&client, &config_errors).await;
 
-                    // Still current? The lint itself takes time, too.
-                    if versions.get(uri.as_str()).map(|v| *v) == Some(version) {
-                        client
-                            .publish_diagnostics(uri, diagnostics, Some(version))
-                            .await;
+                    // Still wanted? The lint itself takes time, too.
+                    if lints.is_latest(&uri, id) {
+                        client.publish_diagnostics(uri, diagnostics, version).await;
                     }
                 }
-                Err(e) => {
+                Err(err) => {
                     client
-                        .log_message(MessageType::ERROR, format!("Parsing error: {:?}", e))
+                        .log_message(MessageType::ERROR, format!("Parsing error: {:?}", err))
                         .await;
+
+                    let parsed = vale::ValeError::parse(&err.to_string());
+                    if let Some(parsed) = &parsed {
+                        Self::place_error(&client, &config_errors, parsed).await;
+                    }
                     // No popup while typing: the error waits where it was
                     // placed, and a save still announces it.
-                    if let Some(parsed) = vale::ValeError::parse(&e.to_string()) {
-                        Self::place_error(&client, &config_errors, &parsed).await;
+                    if !typing {
+                        let message = parsed.map_or(err.to_string(), |p| p.to_string());
+                        client.show_message(MessageType::ERROR, message).await;
                     }
                 }
             }
         });
     }
 
-    /// `lint` runs Vale over `uri` and publishes what it reports.
-    ///
-    /// Vale reads the file from disk; the text we hold is only for placing
-    /// what it reports.
-    async fn lint(&self, uri: &Url) {
-        let fp = uri.to_file_path();
-
-        let vale = self.vale();
-        let has_cli = vale.is_installed();
-        let rope = self.text_of(uri).unwrap_or_default();
-
-        if has_cli && fp.is_ok() {
-            match vale.run(fp.unwrap(), self.config_path(), self.config_filter()) {
-                Ok(result) => {
-                    let mut diagnostics = Vec::new();
-                    for (_, v) in result.iter() {
-                        for alert in v {
-                            diagnostics.push(utils::alert_to_diagnostic(alert, &rope));
-                        }
-                    }
-                    Self::clear_errors(&self.client, &self.config_errors).await;
-                    self.client
-                        .publish_diagnostics(uri.clone(), diagnostics, None)
-                        .await;
-                }
-                Err(err) => {
-                    self.client
-                        .log_message(MessageType::ERROR, format!("Parsing error: {:?}", err))
-                        .await;
-                    match vale::ValeError::parse(&err.to_string()) {
-                        Some(parsed) => {
-                            Self::place_error(&self.client, &self.config_errors, &parsed).await;
-                            self.client.show_message(MessageType::ERROR, parsed).await;
-                        }
-                        None => {
-                            self.client.show_message(MessageType::ERROR, err).await;
-                        }
-                    };
-                }
-            }
-        } else if !has_cli {
-            // Say which binary is missing: a configured path that doesn't
-            // exist is a typo to fix, not a missing install.
-            let message = match vale.custom_exe {
-                Some(exe) => format!("Configured Vale binary not found: {}", exe.display()),
-                None => "Vale CLI not installed!".to_string(),
-            };
-            self.client.log_message(MessageType::WARNING, message).await;
-        } else {
-            self.client
-                .log_message(MessageType::INFO, "No file path found. Is the file saved?")
-                .await;
-        }
-    }
-
-    /// `install_or_update` downloads Vale off the async runtime.
-    ///
-    /// It reaches the network through a blocking client, which builds and
-    /// drops a runtime of its own -- doing that inside an async context
-    /// panics and takes the whole server down with it.
-    async fn install_or_update(&self) -> std::result::Result<String, crate::error::Error> {
+    async fn install(&self) {
         let cli = self.vale();
-        match tokio::task::spawn_blocking(move || cli.install_or_update()).await {
-            Ok(result) => result,
-            Err(e) => Err(crate::error::Error::from(e.to_string())),
+        match blocking(move || cli.install_or_update()).await {
+            Ok(status) => {
+                self.client.log_message(MessageType::INFO, status).await;
+            }
+            Err(err) => {
+                self.client
+                    .show_message(MessageType::INFO, err.to_string())
+                    .await;
+                self.client
+                    .log_message(MessageType::ERROR, err.to_string())
+                    .await;
+            }
         }
     }
 
-    async fn init(&self, params: Option<Value>) {
-        self.parse_params(params);
-        if self.should_install() {
-            match self.install_or_update().await {
-                Ok(status) => {
-                    self.client.log_message(MessageType::INFO, status).await;
-                }
-                Err(err) => {
-                    self.client
-                        .show_message(MessageType::INFO, err.to_string())
-                        .await;
-                    self.client
-                        .log_message(MessageType::ERROR, err.to_string())
-                        .await;
-                }
-            }
-        }
+    async fn config_for(&self, uri: &Url) -> std::result::Result<vale::ValeConfig, Error> {
+        let (cli, config_path, root) = (self.vale(), self.config_path(), self.root_for(uri));
+        blocking(move || cli.config(config_path, root)).await
+    }
+
+    async fn metrics(
+        &self,
+        fp: PathBuf,
+    ) -> std::result::Result<serde_json::Map<String, Value>, Error> {
+        let (cli, config_path) = (self.vale(), self.config_path());
+        blocking(move || cli.metrics(fp, config_path)).await
     }
 
     /// `place_error` publishes an error Vale placed in a file as a
@@ -762,60 +754,68 @@ impl Backend {
     }
 
     fn get_string(&self, key: &str) -> String {
-        if self.get_setting(key).is_some() {
-            let value = self.get_setting(key).unwrap();
-            if value.is_string() {
-                return value.as_str().unwrap().to_string();
-            }
+        match self.get_setting(key) {
+            Some(Value::String(value)) => value,
+            _ => String::new(),
         }
-        "".to_string()
     }
 
     fn get_setting(&self, key: &str) -> Option<Value> {
-        if self.param_map.contains_key(key) {
-            let value = self.param_map.get(key).unwrap();
-            return Some(value.clone());
-        }
-        None
+        self.param_map.get(key).map(|value| value.clone())
     }
 
-    fn update(&self, params: TextDocumentItem) {
+    fn update(&self, uri: &Url, text: &str) {
         self.document_map
-            .insert(params.uri.to_string(), Rope::from_str(&params.text));
+            .insert(uri.to_string(), Rope::from_str(text));
+    }
+
+    fn open_text(&self, uri: &Url) -> Option<Rope> {
+        self.document_map.get(uri.as_str()).map(|rope| rope.clone())
+    }
+
+    fn open_documents(&self) -> Vec<Url> {
+        self.document_map
+            .iter()
+            .filter_map(|doc| Url::parse(doc.key()).ok())
+            .collect()
     }
 
     /// `text_of` returns a document's text: what the client last sent, or
     /// what is on disk for one it hasn't opened.
     fn text_of(&self, uri: &Url) -> Option<Rope> {
-        if let Some(rope) = self.document_map.get(uri.as_str()) {
-            return Some(rope.clone());
+        if let Some(rope) = self.open_text(uri) {
+            return Some(rope);
         }
         let text = std::fs::read_to_string(uri.to_file_path().ok()?).ok()?;
         Some(Rope::from_str(&text))
     }
 
-    fn get_ext(&self, uri: Url) -> String {
-        let ext = uri.path().split('.').last().unwrap_or("");
+    async fn kind_of(&self, uri: &Url) -> Kind {
         if ini::is_config(uri.path()) {
-            return "ini".to_string();
-        } else if ext == "yml" {
-            let config = self.vale().config(self.config_path(), self.root_for(&uri));
-            if config.is_ok() {
-                let styles = config.unwrap().styles_paths();
-                let p = styles::StylesPath::new(styles);
-                if p.has(uri.path()).unwrap_or(false) {
-                    return "yml".to_string();
-                }
-            }
+            return Kind::Config;
         }
-        "".to_string()
+
+        // Any YAML file could be a rule; only the config says where those are.
+        let Ok(path) = uri.to_file_path() else {
+            return Kind::Prose;
+        };
+        if !styles::is_rule(&path) {
+            return Kind::Prose;
+        }
+
+        match self.config_for(uri).await {
+            Ok(config) if styles::StylesPath::new(config.styles_paths()).has(&path) => Kind::Rule,
+            _ => Kind::Prose,
+        }
     }
 
-    /// `actions_for` returns what we can offer for a single alert.
+    /// `actions_for` returns what we can offer for a single alert. `vocabs`
+    /// holds the active vocabularies once an alert has needed them.
     async fn actions_for(
         &self,
         params: &CodeActionParams,
         diagnostic: &Diagnostic,
+        vocabs: &mut Option<Vec<String>>,
     ) -> Vec<CodeActionOrCommand> {
         let data = match &diagnostic.data {
             Some(data) => data,
@@ -837,11 +837,17 @@ impl Backend {
         };
 
         // Offered even when Vale has no replacement to suggest.
-        let mut actions: Vec<CodeActionOrCommand> = self
-            .vocab_actions(params, &alert, diagnostic)
-            .into_iter()
-            .map(CodeActionOrCommand::CodeAction)
-            .collect();
+        let uri = &params.text_document.uri;
+        let mut actions = vec![];
+        if alert.is_misspelling() && !alert.matched.is_empty() {
+            if vocabs.is_none() {
+                let config = self.config_for(uri).await;
+                *vocabs = Some(config.map(|c| c.vocabs()).unwrap_or_default());
+            }
+            for name in vocabs.iter().flatten() {
+                actions.push(Self::vocab_action(uri, name, &alert, diagnostic));
+            }
+        }
 
         // Most alerts carry no action -- a rule that only flags a word has
         // nothing to put in its place -- and asking Vale to fix one of those
@@ -852,7 +858,6 @@ impl Backend {
         }
 
         // As with `fix --apply`, a fix is only for the text it was made for.
-        let uri = &params.text_document.uri;
         let Some(rope) = self.text_of(uri) else {
             return actions;
         };
@@ -864,20 +869,21 @@ impl Backend {
         }
         let range = utils::chars_to_range(found, &rope);
 
-        let fixed = match self
-            .vale()
-            .fix(&raw, self.config_path(), self.root_for(uri))
-        {
-            Ok(fixed) => fixed,
-            Err(e) => {
-                self.client
-                    .log_message(MessageType::ERROR, format!("Error: {}", e))
-                    .await;
-                return actions;
-            }
-        };
+        let mut fixes = alert.suggestions();
+        if fixes.is_empty() {
+            let (cli, config_path, root) = (self.vale(), self.config_path(), self.root_for(uri));
+            fixes = match blocking(move || cli.fix(&raw, config_path, root)).await {
+                Ok(fixed) => fixed.suggestions,
+                Err(e) => {
+                    self.client
+                        .log_message(MessageType::ERROR, format!("Error: {}", e))
+                        .await;
+                    return actions;
+                }
+            };
+        }
 
-        for fix in fixed.suggestions {
+        for fix in fixes {
             actions.push(CodeActionOrCommand::CodeAction(CodeAction {
                 title: utils::make_title(action.clone(), alert.matched.clone(), fix.clone()),
                 kind: Some(CodeActionKind::QUICKFIX),
@@ -906,51 +912,31 @@ impl Backend {
         actions
     }
 
-    /// `vocab_actions` offers to add a flagged term to a vocabulary.
+    /// `vocab_action` offers to add a flagged term to a vocabulary.
     ///
     /// A project can have more than one active vocabulary, so we offer each of
     /// them rather than guessing which one the user meant.
-    fn vocab_actions(
-        &self,
-        params: &CodeActionParams,
+    fn vocab_action(
+        uri: &Url,
+        name: &str,
         alert: &vale::ValeAlert,
         diagnostic: &Diagnostic,
-    ) -> Vec<CodeAction> {
-        let spelling = alert
-            .action
-            .params
-            .as_ref()
-            .is_some_and(|params| params.iter().any(|p| p == "spellings"));
-
-        if !spelling || alert.matched.is_empty() {
-            return vec![];
-        }
-
-        let uri = &params.text_document.uri;
-        let config = match self.vale().config(self.config_path(), self.root_for(uri)) {
-            Ok(config) => config,
-            Err(_) => return vec![],
-        };
-
-        config
-            .vocabs()
-            .into_iter()
-            .map(|name| CodeAction {
-                title: format!("Add '{}' to the '{}' vocabulary", alert.matched, name),
-                kind: Some(CodeActionKind::QUICKFIX),
-                diagnostics: Some(vec![diagnostic.clone()]),
-                command: Some(Command {
-                    title: "Add to vocabulary".to_string(),
-                    command: "vocab.add".to_string(),
-                    arguments: Some(vec![serde_json::json!({
-                        "uri": uri.to_string(),
-                        "vocab": name,
-                        "term": alert.matched,
-                    })]),
-                }),
-                ..CodeAction::default()
-            })
-            .collect()
+    ) -> CodeActionOrCommand {
+        CodeActionOrCommand::CodeAction(CodeAction {
+            title: format!("Add '{}' to the '{}' vocabulary", alert.matched, name),
+            kind: Some(CodeActionKind::QUICKFIX),
+            diagnostics: Some(vec![diagnostic.clone()]),
+            command: Some(Command {
+                title: "Add to vocabulary".to_string(),
+                command: "vocab.add".to_string(),
+                arguments: Some(vec![serde_json::json!({
+                    "uri": uri.to_string(),
+                    "vocab": name,
+                    "term": alert.matched,
+                })]),
+            }),
+            ..CodeAction::default()
+        })
     }
 
     /// `do_add_to_vocab` adds a term to a vocabulary's `accept.txt` (or, when
@@ -987,7 +973,7 @@ impl Backend {
             }
         };
 
-        let config = match self.vale().config(self.config_path(), self.root_for(&uri)) {
+        let config = match self.config_for(&uri).await {
             Ok(config) => config,
             Err(e) => {
                 self.client
@@ -1024,12 +1010,21 @@ impl Backend {
             )
             .await;
 
-        // Re-lint so the change we just made is reflected without an edit.
-        self.lint(&uri).await;
+        // Re-lint so the change we just made is reflected without an edit. The
+        // buffer may be ahead of the file.
+        if self.open_text(&uri).is_some() {
+            let source = if self.should_lint_on_change() {
+                Source::Buffer(None, Duration::ZERO)
+            } else {
+                Source::File
+            };
+            self.start_lint(uri, source);
+        }
     }
 
     async fn do_install(&self) {
-        match self.install_or_update().await {
+        let cli = self.vale();
+        match blocking(move || cli.install_or_update()).await {
             Ok(status) => {
                 self.client.show_message(MessageType::INFO, status).await;
             }
@@ -1059,7 +1054,7 @@ impl Backend {
             }
         };
 
-        match self.vale().metrics(fp, self.config_path()) {
+        match self.metrics(fp).await {
             Ok(metrics) => {
                 let report = metrics
                     .iter()
@@ -1097,7 +1092,8 @@ impl Backend {
 
         let mut failures = Vec::new();
         for root in targets {
-            if let Err(e) = self.vale().sync(self.config_path(), root.clone()) {
+            let (cli, config_path, cwd) = (self.vale(), self.config_path(), root.clone());
+            if let Err(e) = blocking(move || cli.sync(config_path, cwd)).await {
                 failures.push(if root.is_empty() {
                     e.to_string()
                 } else {
@@ -1121,18 +1117,23 @@ impl Backend {
     }
 
     async fn do_compile(&self, arguments: Vec<Value>) {
-        if arguments.len() == 0 {
+        let path = arguments
+            .first()
+            .and_then(Value::as_str)
+            .and_then(|uri| Url::parse(uri).ok())
+            .and_then(|uri| uri.to_file_path().ok());
+
+        let Some(path) = path else {
             self.client
-                .show_message(MessageType::ERROR, "No URI provided. Please try again.")
+                .show_message(
+                    MessageType::ERROR,
+                    "Expected the URI of a rule. Please try again.",
+                )
                 .await;
             return;
-        }
+        };
 
-        let arg = arguments[0].as_str().unwrap().to_string();
-        let uri = Url::parse(&arg).unwrap().to_file_path().unwrap();
-
-        let ext = uri.extension().unwrap().to_str().unwrap();
-        if ext != "yml" {
+        if !styles::is_rule(&path) {
             self.client
                 .show_message(
                     MessageType::ERROR,
@@ -1142,30 +1143,15 @@ impl Backend {
             return;
         }
 
-        // Uploading to Regex101 goes through a blocking client, which can't
-        // be dropped on the async runtime -- see `install_or_update`.
-        let cli = self.vale();
-        let config_path = self.config_path();
-        let root = self.root_for_path(&uri);
-        let rule = uri.to_str().unwrap().to_string();
-
-        let resp =
-            match tokio::task::spawn_blocking(move || cli.upload_rule(config_path, root, rule))
-                .await
-            {
-                Ok(resp) => resp,
-                Err(e) => {
-                    self.client
-                        .show_message(MessageType::ERROR, format!("Failed to compile rule: {}", e))
-                        .await;
-                    return;
-                }
-            };
+        let (cli, config_path) = (self.vale(), self.config_path());
+        let root = self.root_for_path(&path);
+        let rule = path.to_string_lossy().to_string();
+        let resp = blocking(move || cli.upload_rule(config_path, root, rule)).await;
 
         match resp {
             Ok(r) => {
                 let session = format!("https://regex101.com/r/{}", r.permalink_fragment);
-                match open::that(session) {
+                match blocking(move || Ok(open::that_detached(session)?)).await {
                     Ok(_) => {
                         self.client
                             .show_message(

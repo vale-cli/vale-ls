@@ -1,5 +1,9 @@
 use core::fmt;
-use std::{collections::HashSet, fs, path::PathBuf};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use crate::error::Error;
 
@@ -79,9 +83,22 @@ impl StylesPath {
         Ok(styles)
     }
 
-    pub fn has(&self, path: &str) -> Result<bool, Error> {
-        let idx = self.index()?;
-        Ok(idx.iter().any(|e| e.path.to_string_lossy() == path))
+    /// `has` reports whether `path` is a rule in one of the styles.
+    ///
+    /// Vale and the client may spell a directory differently -- a symlink, or
+    /// the case of a Windows drive -- so it's the real ones that compare.
+    pub fn has(&self, path: &Path) -> bool {
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let Some(style) = path.parent().map(real) else {
+            return false;
+        };
+
+        is_rule(path)
+            && self
+                .index()
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.kind == EntryType::Style && real(&e.path) == style)
     }
 
     fn get(&self, kind: EntryType) -> Result<Vec<PathEntry>, Error> {
@@ -98,13 +115,16 @@ impl StylesPath {
     }
 
     fn add_to_vocab(&self, name: &str, term: &str, accept: bool) -> Result<(), Error> {
-        let root = self.path();
-
+        // Vale reads a vocabulary from the first search path that has it, and
         // `Vocab` is the pre-v3 location of `config/vocabularies`.
-        let mut dir = root.join("config").join("vocabularies").join(name);
-        if !dir.is_dir() && root.join("Vocab").join(name).is_dir() {
-            dir = root.join("Vocab").join(name);
-        }
+        let current = |root: &PathBuf| root.join("config").join("vocabularies").join(name);
+        let dir = self
+            .roots
+            .iter()
+            .map(current)
+            .chain(self.roots.iter().map(|root| root.join("Vocab").join(name)))
+            .find(|dir| dir.is_dir())
+            .unwrap_or_else(|| current(&self.path()));
 
         // A YAML vocabulary takes the term when its list can be edited in
         // place; otherwise the term goes to the `.txt` file Vale also reads.
@@ -128,13 +148,22 @@ impl StylesPath {
         fs::create_dir_all(&dir)?;
         let content = fs::read_to_string(&path).unwrap_or_default();
 
+        // Its lines are patterns, and one that doesn't compile stops Vale.
+        let pattern = pattern_for(term);
         let mut lines = content.lines().collect::<Vec<_>>();
-        if lines.contains(&term) {
+        if lines
+            .iter()
+            .any(|l| l.trim() == term || l.trim() == pattern)
+        {
             return Ok(());
         }
 
-        lines.push(term);
-        lines.sort_by_key(|line| line.to_lowercase());
+        // A comment belongs with the lines around it, so those stay put.
+        let commented = lines.iter().any(|l| l.trim().starts_with("# "));
+        lines.push(&pattern);
+        if !commented {
+            lines.sort_by_key(|line| line.to_lowercase());
+        }
 
         fs::write(path, lines.join("\n") + "\n")?;
 
@@ -172,7 +201,7 @@ impl StylesPath {
                 } else if path.is_dir() {
                     entries.push(PathEntry {
                         name: dir_name,
-                        size: fs::read_dir(path.clone()).unwrap().count(),
+                        size: fs::read_dir(&path).map_or(0, |dir| dir.count()),
                         path: path.clone(),
                         kind: EntryType::Style,
                     });
@@ -192,28 +221,44 @@ impl StylesPath {
     }
 
     fn index_dir(&self, path: PathBuf, kind: EntryType) -> Result<Vec<PathEntry>, Error> {
-        let mut entries = vec![];
+        // One directory we can't read shouldn't hide the others.
+        let Ok(dir) = fs::read_dir(path) else {
+            return Ok(vec![]);
+        };
 
-        fs::read_dir(path)?
-            .into_iter()
-            .filter(|r| r.is_ok())
-            .map(|r| r.unwrap().path())
-            .for_each({
-                |path| {
-                    let ext = path.extension().unwrap_or("".as_ref());
-                    if ext == "yml" || (path.is_dir() && kind == EntryType::Vocab) {
-                        entries.push(PathEntry {
-                            name: self.entry_name(path.clone()),
-                            size: 0,
-                            path: path.clone(),
-                            kind: kind.clone(),
-                        });
-                    }
-                }
-            });
-
-        Ok(entries)
+        Ok(dir
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| is_rule(path) || (path.is_dir() && kind == EntryType::Vocab))
+            .map(|path| PathEntry {
+                name: self.entry_name(path.clone()),
+                size: 0,
+                path,
+                kind: kind.clone(),
+            })
+            .collect())
     }
+}
+
+/// `is_rule` reports whether `path` has an extension Vale loads rules from.
+pub fn is_rule(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext == "yml" || ext == "yaml")
+}
+
+/// `pattern_for` returns `term` as a pattern that matches it. A lone `.` is
+/// left as is: it already matches, and `Node.js` reads better that way.
+fn pattern_for(term: &str) -> String {
+    if !term.contains(|c| r"\+*?()[]{}|^$".contains(c)) {
+        return term.to_string();
+    }
+    let mut pattern = String::new();
+    for c in term.chars() {
+        if r"\.+*?()[]{}|^$".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
 }
 
 /// `add_to_yaml_list` returns `content` with `term` appended to its
@@ -335,11 +380,23 @@ fn entry_term(item: &str) -> String {
 mod tests {
     use super::*;
 
-    const STYLES: &str = ".github/styles";
+    /// Two styles, with eight rules between them, and a vocabulary.
+    fn sample() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (style, rules) in [("Readability", 7), ("Test", 1)] {
+            fs::create_dir(dir.path().join(style)).unwrap();
+            for i in 0..rules {
+                fs::write(dir.path().join(style).join(format!("{i}.yml")), "").unwrap();
+            }
+        }
+        fs::create_dir_all(dir.path().join("config/vocabularies/LSP")).unwrap();
+        dir
+    }
 
     #[test]
     fn index() {
-        let p = StylesPath::new(vec![PathBuf::from(STYLES)]);
+        let dir = sample();
+        let p = StylesPath::new(vec![dir.path().to_path_buf()]);
 
         assert_eq!(p.count(EntryType::Style).unwrap(), 2);
         assert_eq!(p.count(EntryType::Rule).unwrap(), 8);
@@ -358,7 +415,11 @@ mod tests {
 
     #[test]
     fn index_skips_missing_paths() {
-        let p = StylesPath::new(vec![PathBuf::from("does-not-exist"), PathBuf::from(STYLES)]);
+        let dir = sample();
+        let p = StylesPath::new(vec![
+            PathBuf::from("does-not-exist"),
+            dir.path().to_path_buf(),
+        ]);
 
         assert_eq!(p.count(EntryType::Style).unwrap(), 2);
         assert_eq!(p.count(EntryType::Rule).unwrap(), 8);
@@ -523,10 +584,90 @@ mod tests {
 
     #[test]
     fn duplicates_are_reported_once() {
-        let p = StylesPath::new(vec![PathBuf::from(STYLES), PathBuf::from(STYLES)]);
+        let dir = sample();
+        let root = dir.path().to_path_buf();
+        let p = StylesPath::new(vec![root.clone(), root]);
 
         // "Vale" is built in, so it's always included.
         assert_eq!(p.get_styles().unwrap().len(), 3);
         assert_eq!(p.get_vocab().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_term_is_added_as_a_pattern_that_matches_it() {
+        for (before, term, want) in [
+            ("", "C++", "C\\+\\+\n"),
+            ("C\\+\\+\n", "C++", "C\\+\\+\n"),
+            ("", "Node.js", "Node.js\n"),
+            ("", "f(x)", "f\\(x\\)\n"),
+            // Sorting would part a comment from what it's about.
+            (
+                "# People\nZoe\n# Tools\ngit\n",
+                "Ann",
+                "# People\nZoe\n# Tools\ngit\nAnn\n",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let vocab = dir.path().join("config").join("vocabularies").join("Proj");
+            fs::create_dir_all(&vocab).unwrap();
+            fs::write(vocab.join("accept.txt"), before).unwrap();
+
+            let p = StylesPath::new(vec![dir.path().to_path_buf()]);
+            p.add_to_accept("Proj", term).unwrap();
+            let got = fs::read_to_string(vocab.join("accept.txt")).unwrap();
+            assert_eq!(got, want, "{term}");
+            if term != "Ann" {
+                let line = regex::Regex::new(&format!("^(?:{})$", got.trim())).unwrap();
+                assert!(line.is_match(term));
+            }
+        }
+    }
+
+    #[test]
+    fn a_term_goes_to_the_vocabulary_vale_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (global, project) = (dir.path().join("global"), dir.path().join("project"));
+        let vocab = global.join("config").join("vocabularies").join("Team");
+        fs::create_dir_all(&vocab).unwrap();
+        fs::create_dir_all(&project).unwrap();
+
+        let p = StylesPath::new(vec![global, project.clone()]);
+        p.add_to_accept("Team", "alpha").unwrap();
+        assert!(vocab.join("accept.txt").exists());
+
+        // One that's nowhere yet is the project's.
+        p.add_to_accept("New", "alpha").unwrap();
+        assert!(project.join("config/vocabularies/New/accept.txt").exists());
+    }
+
+    #[test]
+    fn rules_are_known_by_either_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("My Styles");
+        fs::create_dir_all(root.join("Mine")).unwrap();
+        fs::create_dir_all(root.join("config")).unwrap();
+        for rule in ["A.yml", "B.yaml", "README.md"] {
+            fs::write(root.join("Mine").join(rule), "").unwrap();
+        }
+
+        let p = StylesPath::new(vec![root.clone()]);
+        assert_eq!(p.count(EntryType::Rule).unwrap(), 2);
+        for (path, want) in [
+            ("Mine/A.yml", true),
+            ("Mine/B.yaml", true),
+            ("Mine/README.md", false),
+            ("Mine/../Mine/A.yml", true),
+            ("config/A.yml", false),
+            ("A.yml", false),
+        ] {
+            assert_eq!(p.has(&root.join(path)), want, "{path}");
+        }
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            assert!(p.has(&link.join("Mine").join("A.yml")));
+        }
     }
 }

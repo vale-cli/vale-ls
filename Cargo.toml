@@ -5,26 +5,27 @@ publish = false
 version = "0.6.2"
 
 [dependencies]
-clap = {version = "4.2.1", features = ["derive"]}
-dashmap = "5.1.0"
-env_logger = "0.9.0"
-thiserror = "1.0"
-flate2 = "1.0.25"
-im-rc = "15.0.0"
-log = "0.4.14"
-reqwest = {version = "0.11", default-features = false, features = ["json", "blocking", "rustls-tls-native-roots"]}
+clap = {version = "4.6", features = ["derive"]}
+dashmap = "6.1"
+env_logger = {version = "0.11", default-features = false}
+flate2 = "1.1"
+log = "0.4"
+open = "5.4"
+regex = "1.11"
+# 0.12 rather than 0.13, whose TLS backend needs CMake on the release targets.
+reqwest = {version = "0.12.28", default-features = false, features = ["json", "blocking", "rustls-tls-native-roots"]}
 # Lines end where LSP says they do: at `\n`, `\r\n`, and `\r`.
-ropey = {version = "1.5.0", default-features = false, features = ["cr_lines", "simd"]}
-semver = "1.0.17"
+ropey = {version = "1.6", default-features = false, features = ["cr_lines", "simd"]}
+semver = "1.0"
 serde = {version = "1.0", features = ["derive"]}
-serde_json = "1.0.78"
-tar = "0.4.38"
-tempfile = "3.5.0"
-tokio = {version = "1.17.0", features = ["full"]}
-tower-lsp = {version = "0.19.0", features = ["proposed"]}
-tower = "0.4"
-which = "4.4.0"
-yaml-rust = "0.4.5"
-zip-extract = "0.1.2"
-regex = "1.7.3"
-open = "4.0.1"
+serde_json = "1.0.157"
+sha2 = "0.10.9"
+tar = "0.4.47"
+tempfile = "3.20"
+thiserror = "2.0"
+tokio = {version = "1.53.3", features = ["io-std", "macros", "rt-multi-thread", "sync", "time"]}
+tower = "0.5"
+tower-lsp = {version = "0.20", features = ["proposed"]}
+which = "8.0"
+yaml-rust2 = "0.13"
+zip = {version = "9.0.5", default-features = false, features = ["deflate"]}
