@@ -87,6 +87,38 @@ pub(crate) fn alert_to_range(alert: vale::ValeAlert) -> Range {
     }
 }
 
+/// `widen_removal` takes one adjacent space along with a removed match, so
+/// that two aren't left behind, unless a word beside the match needs it. It
+/// is the rule `vale fix --apply` follows.
+pub(crate) fn widen_removal(mut r: Range, rope: &Rope) -> Range {
+    // These open or close text alike, so what is past them decides.
+    let marks = |c: &char| "*_\"'`".contains(*c);
+
+    let Some(line) = rope.get_line(r.start.line as usize) else {
+        return r;
+    };
+    let line: Vec<char> = line.chars().collect();
+    let (start, end) = (r.start.character as usize, r.end.character as usize);
+    if start > end || end > line.len() {
+        return r;
+    }
+
+    if line.get(end) == Some(&' ') {
+        let before = line[..start].iter().rev().find(|c| !marks(c));
+        if before.map_or(true, |c| c.is_whitespace() || "([{<“‘—–-/".contains(*c)) {
+            r.end.character += 1;
+        }
+    } else if start > 0 && line[start - 1] == ' ' {
+        let after = line[end..].iter().find(|c| !marks(c));
+        if after.map_or(true, |c| {
+            c.is_whitespace() || ".,;:!?)]}>”’…—–".contains(*c)
+        }) {
+            r.start.character -= 1;
+        }
+    }
+    r
+}
+
 pub(crate) fn severity_to_level(severity: String) -> DiagnosticSeverity {
     match severity.as_str() {
         "error" => DiagnosticSeverity::ERROR,
@@ -249,6 +281,50 @@ mod tests {
             code: "E100".to_string(),
         };
         assert!(error_to_diagnostic(&runtime).is_none());
+    }
+
+    #[test]
+    fn removals_keep_words_apart() {
+        for (text, matched, want) in [
+            ("Wait... what", "...", "Wait what"),
+            ("*Wait*... what", "...", "*Wait* what"),
+            ("Wait ...what", "...", "Wait what"),
+            ("a very good one", "very", "a good one"),
+            ("Very good", "Very", "good"),
+            ("(very good)", "very", "(good)"),
+            ("is *very good*", "very", "is *good*"),
+            ("is good, very.", "very", "is good,."),
+            ("is good very", "very", "is good"),
+            ("is good very\nnext", "very", "is good\nnext"),
+            ("“Größe” is very good", "very", "“Größe” is good"),
+        ] {
+            let rope = Rope::from_str(text);
+            let at = text[..text.find(matched).unwrap()].chars().count() as u32;
+            let len = matched.chars().count() as u32;
+            let r = Range::new(Position::new(0, at), Position::new(0, at + len));
+
+            let r = widen_removal(r, &rope);
+            let chars: Vec<char> = text.chars().collect();
+            let mut got: String = chars[..r.start.character as usize].iter().collect();
+            got.extend(&chars[r.end.character as usize..]);
+            assert_eq!(got, want, "{:?} from {:?}", matched, text);
+        }
+
+        // The page changed since the alert: the range is left as it was.
+        let gone = Range::new(Position::new(4, 0), Position::new(4, 3));
+        assert_eq!(widen_removal(gone, &Rope::from_str("one line")), gone);
+    }
+
+    #[test]
+    fn an_exact_action_stays_exact() {
+        let exact: vale::ValeAction =
+            serde_json::from_str(r#"{"Name": "remove", "Params": null, "Exact": true}"#).unwrap();
+        assert!(exact.exact);
+        assert_eq!(serde_json::to_value(&exact).unwrap()["Exact"], true);
+
+        let plain: vale::ValeAction =
+            serde_json::from_str(r#"{"Name": "remove", "Params": null}"#).unwrap();
+        assert!(!plain.exact);
     }
 
     #[test]

@@ -852,10 +852,10 @@ impl Backend {
         };
 
         let mut range = utils::alert_to_range(alert.clone());
-        if action == "remove" {
-            // NOTE: we need to add a character when deleting to avoid
-            // leaving a double space.
-            range.end.character += 1;
+        if action == "remove" && !alert.action.exact {
+            if let Some(rope) = self.document_map.get(uri.as_str()) {
+                range = utils::widen_removal(range, &rope);
+            }
         }
 
         for fix in fixed.suggestions {

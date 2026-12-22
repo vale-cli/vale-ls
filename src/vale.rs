@@ -101,6 +101,9 @@ pub(crate) struct ValeAction {
     pub name: Option<String>,
     #[serde(rename = "Params")]
     pub params: Option<Vec<String>>,
+    /// The fix is to the page as written, so its space is left alone.
+    #[serde(rename = "Exact", default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
